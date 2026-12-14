@@ -212,3 +212,159 @@ class BadWakeSettings(unittest.TestCase):
     def test_an_unsafe_herdr_target_is_refused_for_every_action_not_only_wake(self):
         ok, msg = tc.act({"label": "evil", "target": "-oProxyCommand=x", "wol": None, "via": None}, "sleep")
         self.assertEqual((ok, msg), (False, "evil: unsafe ssh target: '-oProxyCommand=x'"))
+
+
+class Patched:
+    """Swap module attributes for one test; ssh, sudo and OS commands are the external boundary."""
+
+    def __init__(self, **swaps):
+        self.swaps, self.saved = swaps, {}
+
+    def __enter__(self):
+        for k, v in self.swaps.items():
+            obj, name = self.where(k)
+            self.saved[k] = getattr(obj, name)
+            setattr(obj, name, v)
+
+    def __exit__(self, *exc):
+        for k, v in self.saved.items():
+            obj, name = self.where(k)
+            setattr(obj, name, v)
+
+    @staticmethod
+    def where(k):
+        for prefix, mod in (("sub_", tc.subprocess), ("shutil_", tc.shutil)):
+            if k.startswith(prefix):
+                return mod, k[len(prefix):]
+        return tc, k
+
+
+def done(rc=0, out="", err=""):
+    return lambda argv, *a, **k: tc.subprocess.CompletedProcess(argv, rc, out, err)
+
+
+class OtherPeoplesMachines(unittest.TestCase):
+    def test_a_machine_without_tailchat_says_so_instead_of_a_shell_error(self):
+        with Patched(sub_run=done(127, "", "zsh:1: command not found: tailchat\n")):
+            self.assertEqual(tc.act({"label": "studio", "target": "studio", "wol": None, "via": None}, "sleep"),
+                             (False, "studio: tailchat is not installed there (run install.sh on it)"))
+
+    def test_relay_can_be_named_by_its_herdr_label_not_only_its_ssh_target(self):
+        herdr = [{"label": "pc", "target": "home-pc"}, {"label": "mac", "target": "macbook"}]
+        ms = tc.machines(herdr, {"mac": {"wol": MAC, "via": "pc"}})
+        self.assertEqual(ms[1]["via"], "home-pc")
+
+    def test_a_herdr_entry_without_an_ssh_target_is_skipped_not_a_crash(self):
+        self.assertEqual(tc.machines([{"label": "local", "enabled": True}], {}), [])
+
+    def test_ssh_refusing_the_login_is_not_reported_as_asleep(self):
+        self.assertEqual(tc.probe_state(255, "user@studio: Permission denied (publickey).\n"),
+                         "ssh login refused")
+        self.assertEqual(tc.probe_state(255, "Host key verification failed.\n"),
+                         "unknown host key: ssh to it once by hand")
+        self.assertEqual(tc.probe_state(255, "ssh: connect to host studio port 22: Operation timed out\n"),
+                         "asleep / offline")
+        self.assertEqual(tc.probe_state(0, ""), "awake")
+
+
+class LinuxAndWindowsHosts(unittest.TestCase):
+    def test_keep_awake_on_linux_or_windows_says_unsupported_instead_of_claiming_always_on(self):
+        for os_name in ("linux", "wsl"):
+            with Patched(system=lambda o=os_name: o):
+                ok, msg = tc.run_local("rest")
+            self.assertFalse(ok, os_name)
+            self.assertIn("not supported", msg)
+
+    def test_waking_a_linux_box_that_answered_ssh_reports_it_awake(self):
+        with Patched(system=lambda: "linux"):
+            self.assertEqual(tc.run_local("wake"), (True, "this machine is awake"))
+
+    def test_linux_restart_refused_by_polkit_is_reported_not_claimed_done(self):
+        started = []
+        with Patched(system=lambda: "linux", sub_run=done(0, 's "challenge"\n'), shutil_which=lambda exe: exe,
+                     sub_Popen=lambda *a, **k: started.append(a)):
+            ok, msg = tc.run_local("restart")
+        self.assertFalse(ok)
+        self.assertIn("password", msg)
+        self.assertEqual(started, [])
+
+    def test_linux_restart_allowed_by_polkit_goes_ahead(self):
+        started = []
+        with Patched(system=lambda: "linux", sub_run=done(0, 's "yes"\n'), shutil_which=lambda exe: exe,
+                     sub_Popen=lambda *a, **k: started.append(a)):
+            self.assertEqual(tc.run_local("restart"), (True, "restart: done"))
+        self.assertEqual(len(started), 1)
+
+    def test_restart_with_windows_interop_off_is_an_error_not_a_silent_done(self):
+        started = []
+        with Patched(system=lambda: "wsl", WIN="/nonexistent/System32", sub_Popen=lambda *a, **k: started.append(a)):
+            ok, msg = tc.run_local("restart")
+        self.assertEqual(started, [])
+        self.assertFalse(ok)
+        self.assertIn("shutdown.exe", msg)
+
+    def test_wake_packet_failure_returns_an_error_code_not_a_traceback(self):
+        def missing(argv, *a, **k):
+            raise FileNotFoundError(2, "No such file or directory", argv[0])
+        with Patched(system=lambda: "wsl", sub_call=missing):
+            self.assertEqual(tc.send_wol(MAC), 1)
+
+
+class MacWithoutSetup(unittest.TestCase):
+    def test_sleep_still_works_before_setup_when_keep_awake_was_never_on(self):
+        ran, started = [], []
+        def run(argv, *a, **k):
+            ran.append(argv)
+            if argv[0] == "sudo":
+                return tc.subprocess.CompletedProcess(argv, 1, "", "sudo: a password is required\n")
+            return tc.subprocess.CompletedProcess(argv, 0, " SleepDisabled\t\t0\n", "")
+        with Patched(system=lambda: "darwin", sub_run=run, sub_Popen=lambda *a, **k: started.append(a),
+                     shutil_which=lambda exe: exe):
+            self.assertEqual(tc.run_local("sleep"), (True, "sleep: done"))
+        self.assertEqual(len(started), 1)
+
+    def test_sleep_before_setup_with_keep_awake_on_asks_for_setup(self):
+        def run(argv, *a, **k):
+            if argv[0] == "sudo":
+                return tc.subprocess.CompletedProcess(argv, 1, "", "sudo: a password is required\n")
+            return tc.subprocess.CompletedProcess(argv, 0, " SleepDisabled\t\t1\n", "")
+        with Patched(system=lambda: "darwin", sub_run=run, sub_Popen=lambda *a, **k: None):
+            ok, msg = tc.run_local("sleep")
+        self.assertFalse(ok)
+        self.assertIn("tailchat setup", msg)
+
+
+class Cli(unittest.TestCase):
+    def test_help_is_not_an_error(self):
+        with self.assertRaises(SystemExit) as e:
+            tc.main(["--help"])
+        self.assertEqual(e.exception.code, 0)
+
+    def test_list_checks_machines_at_the_same_time_not_one_after_another(self):
+        import io, contextlib, time as t
+        ms = [{"label": f"m{i}", "target": f"h{i}", "wol": None, "via": None} for i in range(4)]
+        with Patched(load=lambda: ms, probe=lambda target: (t.sleep(0.5), "awake")[1]):
+            start = t.monotonic()
+            with contextlib.redirect_stdout(io.StringIO()):
+                tc.main(["list"])
+            self.assertLess(t.monotonic() - start, 1.2)
+
+
+class HerdrNotOnPath(unittest.TestCase):
+    def test_finds_homebrew_herdr_when_ssh_gives_a_bare_path(self):
+        with Patched(shutil_which=lambda exe, path=None: "/opt/homebrew/bin/herdr"
+                     if path and "/opt/homebrew/bin" in path.split(os.pathsep) else None):
+            real = os.environ.pop("HERDR_BIN_PATH", None)
+            try:
+                self.assertEqual(tc.herdr_bin(), "/opt/homebrew/bin/herdr")
+            finally:
+                if real is not None:
+                    os.environ["HERDR_BIN_PATH"] = real
+
+    def test_says_so_when_herdr_is_missing_instead_of_listing_only_this_machine(self):
+        import io, contextlib
+        err = io.StringIO()
+        with Patched(herdr_bin=lambda: None, CONFIG="/nonexistent/machines.json"), contextlib.redirect_stderr(err):
+            ms = tc.load()
+        self.assertEqual([m["label"] for m in ms], ["this machine"])
+        self.assertIn("herdr not found", err.getvalue())

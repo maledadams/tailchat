@@ -47,8 +47,8 @@ None open.
 
 ## Missing features
 
-1. **Back up tailchat.** It has no GitHub remote; it lives only on the three
-   machines. Create a private `maledadams/tailchat` repo and push `main`.
+1. **Back up tailchat.** Done: public at github.com/maledadams/tailchat,
+   with CI on Linux and macOS.
 2. **Show and limit Keep awake.** `tailchat list` and the popup show
    "kept awake" when `pmset -g` reports `SleepDisabled 1`, and a launchd
    check turns it off below 20% battery on battery power. Tests: `local_plan`

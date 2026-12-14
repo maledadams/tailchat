@@ -34,12 +34,48 @@ and you can wake it from the desktop at home, or from anywhere you can SSH into 
   its agents, chats and SSH stay reachable. Undo it with Sleep.
 - **Nothing to run in the background:** one Python file, standard library
   only, Python 3.9+. It runs only when you call it.
+- **Any terminal:** it lives inside herdr, so it works the same in
+  Ghostty, iTerm2, Alacritty, Kitty, WezTerm, Windows Terminal, Terminal.app
+  or anything else herdr runs in. No terminal config to change.
 - **Off switch:** `herdr plugin disable tailchat`.
 
-## Install
+## Set it up with your coding agent
+
+Paste this into Claude Code, Codex, or whatever agent you run inside herdr,
+on each machine. It installs tailchat into *your* herdr setup, whatever
+terminal you use, and checks it works.
+
+```text
+Install tailchat (https://github.com/maledadams/tailchat), a herdr mod for
+waking, sleeping and restarting my machines, on this machine. Steps:
+
+1. Check herdr 0.9+ is installed (`herdr --version`) and list the machines
+   herdr links (`herdr machine list`). If herdr is missing, stop and tell me.
+2. Check `python3` is 3.9 or newer. On a Mac without it, tell me to run
+   `xcode-select --install` and stop.
+3. Clone the repo to ~/tailchat (or `git pull` if it is already there) and
+   run ~/tailchat/install.sh.
+4. If ~/.local/bin is not on my PATH, add it in my shell's rc file.
+5. Add the [[keys.command]] block install.sh printed to my herdr config
+   (~/.config/herdr/config.toml; create it if it does not exist).
+   If prefix+m is already bound there, pick a free key and tell me which.
+   Then run `herdr config check` and `herdr server reload-config`.
+6. Run `tailchat list`. For each machine that is not "awake", tell me why
+   (the state says it: asleep, ssh login refused, unknown host key, ...).
+7. On macOS: tell me to run `tailchat setup` myself (it needs my password),
+   and note the wake address it prints.
+8. If I want to wake sleeping machines, help me write
+   ~/.config/tailchat/machines.json on the machines I wake *from*, using the
+   wake addresses from step 7 and, as "via", the label of an always-on
+   machine on the same home network.
+
+Do not change anything else in my herdr or terminal config.
+```
+
+## Install by hand
 
 You need herdr 0.9+ with your machines already linked
-(`herdr machine list` shows them), and Python 3 on each machine.
+(`herdr machine list` shows them), and Python 3.9+ on each machine.
 
 Do this on **every** machine you want to control or control from:
 
@@ -81,6 +117,25 @@ Do this on **every** machine you want to control or control from:
 Already awake machines need no config at all: Sleep, Keep awake, Restart and
 Shut down work out of the box.
 
+**Linux:** Sleep, Restart and Shut down use `systemctl`. If tailchat says one
+"needs a password on this machine (polkit)", your distro only allows it from
+a local session. Allow it for your user with a polkit rule, for example
+`/etc/polkit-1/rules.d/50-tailchat.rules`:
+
+```js
+polkit.addRule(function (action, subject) {
+  if (subject.user == "YOUR_USER" && [
+      "org.freedesktop.login1.suspend", "org.freedesktop.login1.reboot",
+      "org.freedesktop.login1.power-off",
+      "org.freedesktop.login1.suspend-multiple-sessions",
+      "org.freedesktop.login1.reboot-multiple-sessions",
+      "org.freedesktop.login1.power-off-multiple-sessions"].indexOf(action.id) >= 0)
+    return polkit.Result.YES;
+});
+```
+
+Keep awake is macOS only for now.
+
 ## Use
 
 | You want | Popup | Shell |
@@ -92,7 +147,8 @@ Shut down work out of the box.
 | Restart / shut down | right-click › Restart / Shut down, then `y` | `tailchat power studio restart` |
 
 Keyboard only: arrows to pick, Enter for the menu, `r` refreshes, `q` or Esc
-closes. AI agents use the shell form, so your coding agent can wake the
+closes. If right-click does nothing in your terminal, it isn't passing mouse
+clicks through; the keyboard works everywhere. AI agents use the shell form, so your coding agent can wake the
 machine it needs before it SSHes in.
 
 ## How wake works
@@ -108,6 +164,16 @@ machine it needs before it SSHes in.
 macOS hardware limit, not a tailchat one. For those, use **Keep awake**
 before you walk away: the Mac never sleeps, so it never drops off the
 network. Keep awake runs on battery too, so plug in for long stretches.
+
+## When a machine isn't "awake"
+
+| State | Meaning | Fix |
+|---|---|---|
+| `asleep / offline` | ssh got no answer | Wake it, or check Tailscale is up on it |
+| `ssh login refused` | it answered, but your key isn't accepted | Add your key to its `~/.ssh/authorized_keys` |
+| `unknown host key: ssh to it once by hand` | first connection from this machine | `ssh <target>` once and accept the key |
+| `unknown host name` | the herdr target doesn't resolve | Fix the machine's target in herdr |
+| `tailchat is not installed there` | the machine is up, tailchat isn't | Run `install.sh` on it |
 
 ## Security
 

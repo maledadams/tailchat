@@ -14,7 +14,8 @@ class Popup:
             os.environ.update(TERM="xterm-256color", HOME=home, HERDR_BIN_PATH="false")
             os.execv(sys.executable, [sys.executable, os.path.join(ROOT, "tailchat.py"), "ui"])
         fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
-        self.sgr = "?1006" in self.read(2, raw=True)  # macOS curses only asks for the legacy encoding
+        self.first = self.read(2, raw=True)
+        self.sgr = "?1006" in self.first  # macOS curses only asks for the legacy encoding
 
     def mouse(self, button, col, row, release=False):
         """1-based cell, in the encoding the popup turned on, as herdr would forward it."""
@@ -52,6 +53,17 @@ class Popup:
             os.kill(self.pid, 9)
             os.waitpid(self.pid, 0)
         return done == self.pid
+
+
+class BrokenHerdr(unittest.TestCase):
+    def test_a_failing_herdr_is_explained_on_the_message_line_not_printed_over_the_screen(self):
+        p = Popup()
+        try:
+            screen = re.sub(r"\x1b\[[0-9;?<>]*[A-Za-z]|\x1b[()=>][A-Z0-9]?", "", p.first)
+            self.assertIn("only this machine listed", screen)
+            self.assertNotIn("tailchat: herdr", screen)  # the stderr form, written over curses
+        finally:
+            self.assertTrue(p.close())
 
 
 class ClickingShutDown(unittest.TestCase):

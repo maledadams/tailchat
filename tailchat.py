@@ -17,6 +17,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import socket
 import subprocess
 import sys
@@ -74,13 +75,15 @@ def local_plan(action: str, os_name: str) -> list:
 
 
 def machines(herdr_list: list, config: dict) -> list:
+    linked = [m for m in herdr_list if m.get("target") and m.get("enabled", True)]
+    by_label = {m.get("label"): m["target"] for m in linked}
     out = []
-    for m in herdr_list:
-        if not m.get("enabled", True):
-            continue
-        extra = config.get(m["label"]) or config.get(m["target"]) or {}
-        out.append({"label": m["label"], "target": m["target"],
-                    "wol": extra.get("wol"), "via": extra.get("via")})
+    for m in linked:
+        label = m.get("label") or m["target"]
+        extra = config.get(label) or config.get(m["target"]) or {}
+        via = extra.get("via")
+        out.append({"label": label, "target": m["target"], "wol": extra.get("wol"),
+                    "via": by_label.get(via, via)})  # a relay may be named by its herdr label
     return out
 
 
@@ -98,6 +101,27 @@ def remote_argv(target: str, args: list) -> list:
 
 def probe_argv(target: str) -> list:
     return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4", _check(target, "ssh target"), "true"]
+
+
+def probe_state(rc: int, stderr: str) -> str:
+    """What a failed ssh probe means; an ssh setup problem is not a sleeping machine."""
+    if rc == 0:
+        return "awake"
+    if "Permission denied" in stderr:
+        return "ssh login refused"
+    if "Host key verification failed" in stderr:
+        return "unknown host key: ssh to it once by hand"
+    if "Could not resolve hostname" in stderr:
+        return "unknown host name"
+    return "asleep / offline"
+
+
+def probe(target: str) -> str:
+    try:
+        r = subprocess.run(probe_argv(target), stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    except ValueError as e:
+        return str(e)
+    return probe_state(r.returncode, r.stderr)
 
 
 def sudoers(user: str) -> str:
@@ -134,25 +158,64 @@ def send_wol(mac: str) -> int:
         hexed = ",".join(f"0x{b:02x}" for b in packet)
         ps = (f"$u=New-Object System.Net.Sockets.UdpClient; $u.EnableBroadcast=$true; [byte[]]$p={hexed}; "
               "[void]$u.Send($p,$p.Length,'255.255.255.255',9); $u.Close()")
-        return subprocess.call([WIN + "/WindowsPowerShell/v1.0/powershell.exe", "-NoProfile", "-Command", ps])
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-        s.sendto(packet, ("255.255.255.255", 9))
+        try:
+            return subprocess.call([WIN + "/WindowsPowerShell/v1.0/powershell.exe", "-NoProfile", "-Command", ps])
+        except OSError:  # Windows interop turned off
+            return 1
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            s.sendto(packet, ("255.255.255.255", 9))
+    except OSError:  # no network
+        return 1
     return 0
 
 
+LOGIND = {"sleep": "CanSuspend", "restart": "CanReboot", "shutdown": "CanPowerOff"}
+
+
+def _polkit_refuses(action: str) -> bool:
+    """systemctl over ssh is often refused after we detach; ask logind first. No busctl: let it try."""
+    try:
+        r = subprocess.run(["busctl", "call", "org.freedesktop.login1", "/org/freedesktop/login1",
+                            "org.freedesktop.login1.Manager", LOGIND[action]], capture_output=True, text=True)
+    except OSError:
+        return False
+    return r.returncode == 0 and '"yes"' not in r.stdout
+
+
+def _sleep_disabled() -> bool:
+    r = subprocess.run([PMSET, "-g"], capture_output=True, text=True)
+    return bool(re.search(r"SleepDisabled\s+1", r.stdout))
+
+
 def run_local(action: str) -> tuple:
-    steps = local_plan(action, system())
+    try:
+        return _run_local(action, system())
+    except OSError as e:  # a power command missing here (e.g. Windows interop off in WSL)
+        return False, f"cannot run {e.filename or 'the power command'}: {e.strerror}"
+
+
+def _run_local(action: str, os_name: str) -> tuple:
+    steps = local_plan(action, os_name)
     if not steps:
-        return True, "this machine is always on"
+        if action == "wake":
+            return True, "this machine is awake"
+        return False, f"keep awake is not supported on {os_name} yet; only on macOS"
     *now_steps, last = steps
     for step in now_steps:
         r = subprocess.run(step, capture_output=True, text=True)
-        if r.returncode:
+        # sleep before `tailchat setup`: lifting keep-awake can only be skipped if it was never on
+        if r.returncode and not (action == "sleep" and step[0] == "sudo" and not _sleep_disabled()):
             return False, _sudo_hint(step) or (r.stderr.strip() or f"{step[-1]} failed")
     if action in DETACHED:
+        exe = last[2] if last[0] == "sudo" else last[0]
+        if not shutil.which(exe):  # the detached shell would fail out of sight
+            return False, f"cannot run {exe}: not found"
         if last[0] == "sudo" and subprocess.run(["sudo", "-n", "-l", *last[2:]], capture_output=True).returncode:
             return False, _sudo_hint(last)
+        if last[0] == "systemctl" and _polkit_refuses(action):
+            return False, f"{action} needs a password on this machine (polkit); see the README, Linux section"
         subprocess.Popen(["sh", "-c", "sleep 1; exec " + " ".join(shlex.quote(a) for a in last)],
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          start_new_session=True)
@@ -172,7 +235,10 @@ def _shell(argv) -> int:
 def _remote(target, action) -> tuple:
     r = subprocess.run(remote_argv(target, ["local", action]), stdin=subprocess.DEVNULL, capture_output=True, text=True)
     if r.returncode == 255:
-        return False, f"{target} is asleep or offline"
+        return False, probe_state(255, r.stderr) if "Permission denied" in r.stderr or "Host key" in r.stderr \
+            else f"{target} is asleep or offline"
+    if r.returncode == 127:
+        return False, "tailchat is not installed there (run install.sh on it)"
     lines = (r.stdout + r.stderr).strip().splitlines()
     return r.returncode == 0, lines[-1] if lines else f"{action}: done"
 
@@ -191,13 +257,28 @@ def act(m: dict, action: str) -> tuple:
     return ok, f"{m['label']}: {msg}"  # the reply says "this machine"; name which one
 
 
-def load() -> list:
-    herdr = os.environ.get("HERDR_BIN_PATH") or "herdr"
-    try:
-        herdr_list = json.loads(subprocess.run([herdr, "machine", "list", "--json"], capture_output=True,
-                                               text=True, check=True).stdout or "[]")
-    except (OSError, subprocess.CalledProcessError, ValueError):
-        herdr_list = []
+# ssh runs commands with a bare PATH, so look where herdr's installers put it too
+HERDR_DIRS = ["~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "~/.cargo/bin"]
+
+
+def herdr_bin():
+    if os.environ.get("HERDR_BIN_PATH"):
+        return os.environ["HERDR_BIN_PATH"]
+    path = os.pathsep.join([os.environ.get("PATH", "")] + [os.path.expanduser(d) for d in HERDR_DIRS])
+    return shutil.which("herdr", path=path)
+
+
+def load(warn=lambda msg: print(f"tailchat: {msg}", file=sys.stderr)) -> list:
+    herdr = herdr_bin()
+    herdr_list = []
+    if herdr is None:
+        warn("herdr not found: only this machine listed")
+    else:
+        try:
+            herdr_list = json.loads(subprocess.run([herdr, "machine", "list", "--json"], capture_output=True,
+                                                   text=True, check=True).stdout or "[]")
+        except (OSError, subprocess.CalledProcessError, ValueError):
+            warn("herdr failed: only this machine listed")
     try:
         with open(CONFIG) as f:
             config = json.load(f)
@@ -219,18 +300,21 @@ def find(name: str) -> dict:
 
 def setup():
     if system() != "darwin":
-        print("nothing to set up here: Linux and Windows power commands need no password.")
+        print("nothing to set up here. On Linux, if Sleep or Restart say they need a password,\n"
+              "allow them for your user in polkit (see the README, Linux section).")
         return
     import getpass
     import tempfile
     with tempfile.NamedTemporaryFile("w", suffix=".sudoers", delete=False) as f:
         f.write(sudoers(getpass.getuser()))
-    for step in (["sudo", "visudo", "-cf", f.name],
-                 ["sudo", "install", "-m", "0440", "-o", "root", "-g", "wheel", f.name, "/etc/sudoers.d/tailchat"],
-                 ["sudo", PMSET, "-a", "womp", "1"]):
-        if subprocess.call(step):
-            sys.exit(f"setup stopped at: {' '.join(step)}")
-    os.unlink(f.name)
+    try:
+        for step in (["sudo", "visudo", "-cf", f.name],
+                     ["sudo", "install", "-m", "0440", "-o", "root", "-g", "wheel", f.name, "/etc/sudoers.d/tailchat"],
+                     ["sudo", PMSET, "-a", "womp", "1"]):
+            if subprocess.call(step):
+                sys.exit(f"setup stopped at: {' '.join(step)}")
+    finally:
+        os.unlink(f.name)
     mac = subprocess.run(["ifconfig", "en0"], capture_output=True, text=True).stdout
     hw = re.search(r"ether ([0-9a-f:]{17})", mac)
     print("tailchat ready. Wake address of this Mac:", hw.group(1) if hw else "unknown (en0 missing)")
@@ -250,23 +334,28 @@ def ui():
 
 
 def _ui(scr, curses):
-    curses.curs_set(0)
+    for setup_call in (lambda: curses.curs_set(0), curses.use_default_colors):
+        try:  # not every terminal can hide the cursor or has colours
+            setup_call()
+        except curses.error:
+            pass
     curses.mousemask(curses.ALL_MOUSE_EVENTS | curses.REPORT_MOUSE_POSITION)
-    curses.use_default_colors()
-    items = load()
+    warnings = []
+    items = load(warnings.append)  # stderr would scribble over the curses screen
     state = {i: ("awake" if m["target"] is None else "checking") for i, m in enumerate(items)}
-    st = {"sel": 0, "menu": None, "msg": "right-click or Enter: actions · q: close", "busy": False, "confirm": None}
+    st = {"sel": 0, "menu": None, "msg": warnings[0] if warnings else "right-click or Enter: actions · q: close",
+          "busy": False, "confirm": None}
     lock = threading.Lock()
 
-    def probe(i):
-        ok = _shell(probe_argv(items[i]["target"])) == 0
+    def check(i):
+        result = probe(items[i]["target"])
         with lock:
-            state[i] = "awake" if ok else "asleep / offline"
+            state[i] = result
 
     def refresh():
         for i, m in enumerate(items):
             if m["target"] is not None:
-                threading.Thread(target=probe, args=(i,), daemon=True).start()
+                threading.Thread(target=check, args=(i,), daemon=True).start()
 
     def run_action(i, action):
         st["busy"] = True
@@ -276,7 +365,7 @@ def _ui(scr, curses):
             with lock:
                 st["msg"], st["busy"] = ("✓ " if ok else "✗ ") + msg, False
             if items[i]["target"] is not None:
-                probe(i)
+                check(i)
         threading.Thread(target=work, daemon=True).start()
 
     def choose(action):
@@ -382,10 +471,16 @@ def main(argv):
     cmd, rest = (argv[0], argv[1:]) if argv else ("ui", [])
     if cmd == "ui":
         return ui()
+    if cmd in ("-h", "--help", "help"):
+        print(__doc__)
+        sys.exit(0)
     if cmd == "list":
-        for m in load():
-            up = m["target"] is None or _shell(probe_argv(m["target"])) == 0
-            print(f"{m['label']:<14} {m['target'] or '-':<22} {'awake' if up else 'asleep / offline'}")
+        from concurrent.futures import ThreadPoolExecutor
+        ms = load()
+        with ThreadPoolExecutor(max_workers=16) as pool:  # each probe can take its whole ssh timeout
+            states = list(pool.map(lambda m: "awake" if m["target"] is None else probe(m["target"]), ms))
+        for m, state in zip(ms, states):
+            print(f"{m['label']:<14} {m['target'] or '-':<22} {state}")
         return
     if cmd == "power" and len(rest) == 2:
         ok, msg = act(find(rest[0]), rest[1])
