@@ -3,6 +3,7 @@ import json
 import pathlib
 import tempfile
 import unittest
+import unittest.mock
 
 from test_tailchat import Patched, done, tc
 
@@ -75,6 +76,18 @@ class TranscriptOnDisk(unittest.TestCase):
             d.mkdir(parents=True)
             (d / f"{SID}.jsonl").write_text(line("user", "ping?") + "\n" + line("assistant", [text("pong")]) + "\n")
             self.assertEqual(tc.transcript_reply(SID, root), "pong")
+
+    def test_a_chat_on_another_account_is_found_from_inside_an_account_chat(self):
+        # (Lucia, 2026-12-14) one account or many, even on one machine
+        with tempfile.TemporaryDirectory() as home:
+            work, personal = pathlib.Path(home, ".claude-work"), pathlib.Path(home, ".claude")
+            d = personal / "projects" / "-tmp"
+            d.mkdir(parents=True)
+            work.mkdir()
+            (d / f"{SID}.jsonl").write_text(line("user", "hi") + "\n" + line("assistant", [text("from personal")]) + "\n")
+            env = {"HOME": home, "CLAUDE_CONFIG_DIR": str(work)}
+            with unittest.mock.patch.dict(tc.os.environ, env):
+                self.assertEqual(tc.transcript_reply(SID), "from personal")
 
     def test_missing_transcript_gives_no_answer_instead_of_crashing(self):
         with tempfile.TemporaryDirectory() as root:

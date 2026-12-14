@@ -369,8 +369,8 @@ def transcript_reply(sid: str, root=None):
     if not _SID.match(sid or ""):
         raise ValueError(f"unsafe session id: {sid!r}")
     import glob
-    roots = [root] if root else ([os.environ["CLAUDE_CONFIG_DIR"]] if os.environ.get("CLAUDE_CONFIG_DIR")
-                                 else glob.glob(os.path.expanduser("~/.claude*")))  # one dir per account
+    roots = [root] if root else [os.environ.get("CLAUDE_CONFIG_DIR", "")] + \
+        glob.glob(os.path.join(os.path.expanduser("~"), ".claude*"))  # every account's config dir
     for r in roots:
         for path in glob.glob(os.path.join(r, "projects", "*", sid + ".jsonl")):
             with open(path, encoding="utf-8", errors="replace") as f:
