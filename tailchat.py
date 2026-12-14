@@ -1,0 +1,402 @@
+#!/usr/bin/env python3
+"""tailchat: wake, rest, sleep, restart or shut down the machines herdr links, from any of them.
+
+  tailchat                      popup (herdr prefix+m): right-click or Enter on a machine
+  tailchat power <name> <act>   act on a herdr machine by label or ssh target
+  tailchat list                 herdr machines and whether they answer
+  tailchat local <act>          act on this machine (what ssh runs on the target)
+  tailchat wol <mac>            send a Wake-on-LAN packet from this machine
+  tailchat setup                once per Mac: passwordless power commands + wake on network
+
+Actions: wake, rest (keep running, screen off), sleep, restart, shutdown.
+Wake addresses: ~/.config/tailchat/machines.json, e.g. {"mac": {"wol": "02:00:..", "via": "home-pc"}}
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+ACTIONS = ("wake", "rest", "sleep", "restart", "shutdown")
+DETACHED = {"wake", "sleep", "restart", "shutdown"}  # last step outlives ssh, so the reply gets back first
+WIN = "/mnt/c/Windows/System32"
+CONFIG = os.path.expanduser("~/.config/tailchat/machines.json")
+REMOTE_PATH = 'PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"'
+_SAFE = re.compile(r"^[A-Za-z0-9_.:@-]+$")
+_MAC = re.compile(r"^[0-9a-fA-F]{2}([:-][0-9a-fA-F]{2}){5}$")
+PMSET, SHUTDOWN, CAFFEINATE = "/usr/bin/pmset", "/sbin/shutdown", "/usr/bin/caffeinate"
+
+
+def magic_packet(mac: str) -> bytes:
+    if not _MAC.match(mac or ""):
+        raise ValueError(f"not a MAC address: {mac!r}")
+    return b"\xff" * 6 + bytes.fromhex(re.sub(r"[:-]", "", mac)) * 16
+
+
+def system() -> str:
+    if sys.platform == "darwin":
+        return "darwin"
+    try:
+        with open("/proc/version") as f:
+            return "wsl" if "microsoft" in f.read().lower() else "linux"
+    except OSError:
+        return "linux"
+
+
+def local_plan(action: str, os_name: str) -> list:
+    if action not in ACTIONS:
+        raise ValueError(f"unknown action {action!r}; use one of {', '.join(ACTIONS)}")
+    if os_name == "darwin":
+        return {
+            "wake": [[CAFFEINATE, "-u", "-t", "2"], [CAFFEINATE, "-i", "-t", "600"]],
+            "rest": [["sudo", "-n", PMSET, "-a", "disablesleep", "1"], [PMSET, "displaysleepnow"]],
+            "sleep": [["sudo", "-n", PMSET, "-a", "disablesleep", "0"], [PMSET, "sleepnow"]],
+            "restart": [["sudo", "-n", SHUTDOWN, "-r", "now"]],
+            "shutdown": [["sudo", "-n", SHUTDOWN, "-h", "now"]],
+        }[action]
+    if os_name == "wsl":
+        ps = WIN + "/WindowsPowerShell/v1.0/powershell.exe"
+        return {
+            "wake": [], "rest": [],  # the PC never sleeps on its own
+            "sleep": [[ps, "-NoProfile", "-Command", "Add-Type -AssemblyName System.Windows.Forms; "
+                       "[System.Windows.Forms.Application]::SetSuspendState('Suspend', $false, $false)"]],
+            "restart": [[WIN + "/shutdown.exe", "/r", "/t", "0"]],
+            "shutdown": [[WIN + "/shutdown.exe", "/s", "/t", "0"]],
+        }[action]
+    return {"wake": [], "rest": [], "sleep": [["systemctl", "suspend"]],
+            "restart": [["systemctl", "reboot"]], "shutdown": [["systemctl", "poweroff"]]}[action]
+
+
+def machines(herdr_list: list, config: dict) -> list:
+    out = []
+    for m in herdr_list:
+        if not m.get("enabled", True):
+            continue
+        extra = config.get(m["label"]) or config.get(m["target"]) or {}
+        out.append({"label": m["label"], "target": m["target"],
+                    "wol": extra.get("wol"), "via": extra.get("via")})
+    return out
+
+
+def _check(value: str, what: str) -> str:
+    if not _SAFE.match(value or "") or value.startswith("-"):
+        raise ValueError(f"unsafe {what}: {value!r}")
+    return value
+
+
+def remote_argv(target: str, args: list) -> list:
+    _check(target, "ssh target")
+    cmd = " ".join(_check(a, "argument") for a in args)
+    return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", target, f"{REMOTE_PATH} tailchat {cmd}"]
+
+
+def probe_argv(target: str) -> list:
+    return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4", _check(target, "ssh target"), "true"]
+
+
+def sudoers(user: str) -> str:
+    if not re.match(r"^[A-Za-z_][A-Za-z0-9_.-]{0,31}$", user or ""):
+        raise ValueError(f"unsafe user name: {user!r}")
+    cmds = [f"{PMSET} -a disablesleep 0", f"{PMSET} -a disablesleep 1",
+            f"{SHUTDOWN} -r now", f"{SHUTDOWN} -h now"]
+    return ("# tailchat: power actions over ssh without a password prompt (written by `tailchat setup`)\n"
+            f"{user} ALL=(root) NOPASSWD: {', '.join(cmds)}\n")
+
+
+def wake(m: dict, run, sleep=time.sleep, now=time.monotonic, timeout=90):
+    """Returns (ok, message). run(argv) -> exit code."""
+    if run(probe_argv(m["target"])) == 0:
+        run(remote_argv(m["target"], ["local", "wake"]))
+        return True, f"{m['label']} is awake"
+    if not m.get("wol"):
+        return False, f"{m['label']} is asleep and has no wake address in {CONFIG}"
+    sent = run(remote_argv(m["via"], ["wol", m["wol"]])) if m.get("via") else send_wol(m["wol"])
+    if sent != 0:
+        return False, f"could not send the wake packet via {m.get('via') or 'this machine'}"
+    deadline = now() + timeout
+    while now() < deadline:
+        sleep(5)
+        if run(probe_argv(m["target"])) == 0:
+            run(remote_argv(m["target"], ["local", "wake"]))
+            return True, f"{m['label']} woke up"
+    return False, f"{m['label']} did not wake within {timeout}s (Wi-Fi Macs often ignore wake packets; use Keep awake)"
+
+
+def send_wol(mac: str) -> int:
+    packet = magic_packet(mac)
+    if system() == "wsl":  # the WSL VM sits behind NAT; Windows owns the LAN
+        hexed = ",".join(f"0x{b:02x}" for b in packet)
+        ps = (f"$u=New-Object System.Net.Sockets.UdpClient; $u.EnableBroadcast=$true; [byte[]]$p={hexed}; "
+              "[void]$u.Send($p,$p.Length,'255.255.255.255',9); $u.Close()")
+        return subprocess.call([WIN + "/WindowsPowerShell/v1.0/powershell.exe", "-NoProfile", "-Command", ps])
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        s.sendto(packet, ("255.255.255.255", 9))
+    return 0
+
+
+def run_local(action: str) -> tuple:
+    steps = local_plan(action, system())
+    if not steps:
+        return True, "this machine is always on"
+    *now_steps, last = steps
+    for step in now_steps:
+        r = subprocess.run(step, capture_output=True, text=True)
+        if r.returncode:
+            return False, _sudo_hint(step) or (r.stderr.strip() or f"{step[-1]} failed")
+    if action in DETACHED:
+        if last[0] == "sudo" and subprocess.run(["sudo", "-n", "-l", *last[2:]], capture_output=True).returncode:
+            return False, _sudo_hint(last)
+        subprocess.Popen(["sh", "-c", "sleep 1; exec " + " ".join(shlex.quote(a) for a in last)],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+        return True, f"{action}: done"
+    r = subprocess.run(last, capture_output=True, text=True)
+    return (r.returncode == 0), (f"{action}: done" if r.returncode == 0 else r.stderr.strip())
+
+
+def _sudo_hint(step):
+    return "run `tailchat setup` once on this machine (needs your password)" if step[0] == "sudo" else None
+
+
+def _shell(argv) -> int:
+    return subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True).returncode
+
+
+def _remote(target, action) -> tuple:
+    r = subprocess.run(remote_argv(target, ["local", action]), stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    if r.returncode == 255:
+        return False, f"{target} is asleep or offline"
+    lines = (r.stdout + r.stderr).strip().splitlines()
+    return r.returncode == 0, lines[-1] if lines else f"{action}: done"
+
+
+def act(m: dict, action: str) -> tuple:
+    if action not in ACTIONS:
+        return False, f"unknown action {action!r}"
+    if m["target"] is None:
+        return run_local(action)
+    if action == "wake":
+        return wake(m, run=_shell)
+    return _remote(m["target"], action)
+
+
+def load() -> list:
+    herdr = os.environ.get("HERDR_BIN_PATH") or "herdr"
+    try:
+        herdr_list = json.loads(subprocess.run([herdr, "machine", "list", "--json"], capture_output=True,
+                                               text=True, check=True).stdout or "[]")
+    except (OSError, subprocess.CalledProcessError, ValueError):
+        herdr_list = []
+    try:
+        with open(CONFIG) as f:
+            config = json.load(f)
+    except FileNotFoundError:
+        config = {}
+    except ValueError as e:
+        sys.exit(f"{CONFIG}: {e}")
+    return [{"label": "this machine", "target": None, "wol": None, "via": None}] + machines(herdr_list, config)
+
+
+def find(name: str) -> dict:
+    for m in load():
+        if name in (m["label"], m["target"]) or (name == "local" and m["target"] is None):
+            return m
+    sys.exit(f"no herdr machine called {name!r}; see `tailchat list`")
+
+
+def setup():
+    if system() != "darwin":
+        print("nothing to set up here: Linux and Windows power commands need no password.")
+        return
+    import getpass
+    import tempfile
+    with tempfile.NamedTemporaryFile("w", suffix=".sudoers", delete=False) as f:
+        f.write(sudoers(getpass.getuser()))
+    for step in (["sudo", "visudo", "-cf", f.name],
+                 ["sudo", "install", "-m", "0440", "-o", "root", "-g", "wheel", f.name, "/etc/sudoers.d/tailchat"],
+                 ["sudo", PMSET, "-a", "womp", "1"]):
+        if subprocess.call(step):
+            sys.exit(f"setup stopped at: {' '.join(step)}")
+    os.unlink(f.name)
+    mac = subprocess.run(["ifconfig", "en0"], capture_output=True, text=True).stdout
+    hw = re.search(r"ether ([0-9a-f:]{17})", mac)
+    print("tailchat ready. Wake address of this Mac:", hw.group(1) if hw else "unknown (en0 missing)")
+
+
+# ---------- popup ----------
+
+MENU = [("wake", "Wake up"), ("rest", "Keep awake (screen off)"), ("sleep", "Sleep"),
+        ("restart", "Restart"), ("shutdown", "Shut down")]
+CONFIRM = {"restart", "shutdown"}
+
+
+def ui():
+    os.environ.setdefault("ESCDELAY", "25")
+    import curses
+    curses.wrapper(_ui, curses)
+
+
+def _ui(scr, curses):
+    curses.curs_set(0)
+    curses.mousemask(curses.ALL_MOUSE_EVENTS | curses.REPORT_MOUSE_POSITION)
+    curses.use_default_colors()
+    items = load()
+    state = {i: ("awake" if m["target"] is None else "checking") for i, m in enumerate(items)}
+    st = {"sel": 0, "menu": None, "msg": "right-click or Enter: actions · q: close", "busy": False, "confirm": None}
+    lock = threading.Lock()
+
+    def probe(i):
+        ok = _shell(probe_argv(items[i]["target"])) == 0
+        with lock:
+            state[i] = "awake" if ok else "asleep / offline"
+
+    def refresh():
+        for i, m in enumerate(items):
+            if m["target"] is not None:
+                threading.Thread(target=probe, args=(i,), daemon=True).start()
+
+    def run_action(i, action):
+        st["busy"] = True
+        st["msg"] = f"{dict(MENU)[action].lower()}: {items[i]['label']}…"
+        def work():
+            ok, msg = act(items[i], action)
+            with lock:
+                st["msg"], st["busy"] = ("✓ " if ok else "✗ ") + msg, False
+            if items[i]["target"] is not None:
+                probe(i)
+        threading.Thread(target=work, daemon=True).start()
+
+    def choose(action):
+        i = st["sel"]
+        st["menu"] = None
+        if action in CONFIRM:
+            st["confirm"] = (i, action)
+            st["msg"] = f"{dict(MENU)[action]} {items[i]['label']}?  y / n"
+        else:
+            run_action(i, action)
+
+    refresh()
+    scr.timeout(250)
+    while True:
+        try:
+            scr.erase()
+            h, w = scr.getmaxyx()
+            scr.addnstr(0, 1, "Machines", w - 2, curses.A_BOLD)
+            with lock:
+                for i, m in enumerate(items):
+                    y = 2 + i
+                    if y >= h - 2:
+                        break
+                    dot = "●" if state[i] == "awake" else ("…" if state[i] == "checking" else "○")
+                    line = f" {dot} {m['label']:<14} {state[i]}"
+                    scr.addnstr(y, 1, line.ljust(w - 2), w - 2, curses.A_REVERSE if i == st["sel"] else 0)
+                scr.addnstr(h - 1, 1, st["msg"], w - 2, curses.A_DIM)
+            menu = st["menu"]
+            if menu:
+                my, mx, hi = menu
+                width = max(len(t) for _, t in MENU) + 4
+                mx = min(mx, max(0, w - width - 1))
+                my = min(my, max(0, h - len(MENU) - 2))
+                for k, (_, title) in enumerate(MENU):
+                    scr.addnstr(my + k, mx, f"  {title}".ljust(width), w - mx - 1,
+                                curses.A_REVERSE if k == hi else curses.A_STANDOUT)
+                st["menu"] = (my, mx, hi)
+            scr.refresh()
+        except curses.error:  # window smaller than the frame: skip drawing, keep running
+            pass
+        key = scr.getch()
+        if key == -1:
+            continue
+        if st["confirm"]:
+            if key == curses.KEY_MOUSE:  # the release of the click that asked must not answer
+                try:
+                    curses.getmouse()
+                except curses.error:
+                    pass
+                continue
+            i, action = st["confirm"]
+            st["confirm"] = None
+            if key in (ord("y"), ord("Y")):
+                run_action(i, action)
+            else:
+                st["msg"] = "cancelled"
+            continue
+        if key == curses.KEY_MOUSE:
+            try:
+                _, x, y, _, b = curses.getmouse()
+            except curses.error:
+                continue
+            if st["menu"]:
+                my, mx, _ = st["menu"]
+                k = y - my
+                if b & (curses.BUTTON1_PRESSED | curses.BUTTON1_CLICKED | curses.BUTTON1_RELEASED):
+                    if 0 <= k < len(MENU) and x >= mx:
+                        choose(MENU[k][0])
+                    else:
+                        st["menu"] = None
+                continue
+            row = y - 2
+            if 0 <= row < len(items) and not st["busy"]:
+                st["sel"] = row
+                if b & (curses.BUTTON3_PRESSED | curses.BUTTON3_CLICKED):
+                    st["menu"] = (y, x, 0)
+            continue
+        if key in (ord("q"), 27):
+            if st["menu"]:
+                st["menu"] = None
+                continue
+            return
+        if st["menu"]:
+            my, mx, hi = st["menu"]
+            if key == curses.KEY_UP:
+                st["menu"] = (my, mx, (hi - 1) % len(MENU))
+            elif key == curses.KEY_DOWN:
+                st["menu"] = (my, mx, (hi + 1) % len(MENU))
+            elif key in (10, 13, curses.KEY_ENTER):
+                choose(MENU[hi][0])
+            continue
+        if key == curses.KEY_UP:
+            st["sel"] = (st["sel"] - 1) % len(items)
+        elif key == curses.KEY_DOWN:
+            st["sel"] = (st["sel"] + 1) % len(items)
+        elif key in (10, 13, curses.KEY_ENTER, ord("m")) and not st["busy"]:
+            st["menu"] = (2 + st["sel"], 20, 0)
+        elif key == ord("r"):
+            refresh()
+
+
+def main(argv):
+    cmd, rest = (argv[0], argv[1:]) if argv else ("ui", [])
+    if cmd == "ui":
+        return ui()
+    if cmd == "list":
+        for m in load():
+            up = m["target"] is None or _shell(probe_argv(m["target"])) == 0
+            print(f"{m['label']:<14} {m['target'] or '-':<22} {'awake' if up else 'asleep / offline'}")
+        return
+    if cmd == "power" and len(rest) == 2:
+        ok, msg = act(find(rest[0]), rest[1])
+    elif cmd == "local" and len(rest) == 1:
+        ok, msg = run_local(rest[0]) if rest[0] in ACTIONS else (False, f"unknown action {rest[0]!r}")
+    elif cmd == "wol" and len(rest) == 1:
+        try:
+            ok, msg = send_wol(rest[0]) == 0, f"wake packet sent to {rest[0]}"
+        except ValueError as e:
+            ok, msg = False, str(e)
+    elif cmd == "setup":
+        return setup()
+    else:
+        sys.exit(__doc__)
+    print(msg)
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
