@@ -276,3 +276,36 @@ class NoHerdrAtAll(unittest.TestCase):
                 tc.herdr_argv(m, "agent", "list")
         finally:
             tc.HERDR_DIRS, _, os.environ["PATH"] = real
+
+
+class WakeHoldsUp(unittest.TestCase):
+    MACHINE = {"label": "mac2", "target": "mac2.local", "wol": "02:00:5e:10:00:02", "via": None, "broadcast": None}
+
+    def test_the_wake_packet_is_sent_again_while_waiting_because_one_packet_is_easily_lost(self):
+        sent, clock = [], [0.0]
+        real = tc.send_wol
+        tc.send_wol = lambda mac, addr=None: sent.append(mac) or 0
+        try:
+            tc.wake(self.MACHINE, run=lambda argv: 255, sleep=lambda s: clock.__setitem__(0, clock[0] + s),
+                    now=lambda: clock[0], timeout=60)
+        finally:
+            tc.send_wol = real
+        self.assertEqual(len(sent), 4)  # t=0, 15, 30, 45
+
+    def test_a_failed_wake_on_a_mac_points_at_the_check_that_finds_the_cause(self):
+        ok, msg = tc.wake(self.MACHINE, run=lambda argv: 255 if "wol" not in argv else 0,
+                          sleep=lambda s: None, now=iter(range(0, 999, 40)).__next__, timeout=60)
+        self.assertFalse(ok)
+        self.assertIn("tailchat check mac2", msg)
+
+    def test_advice_names_wake_on_network_being_off_and_a_wrong_wake_address(self):
+        info = {"os": "darwin", "wake_on_network": False, "mac": "aa:bb:cc:dd:ee:ff"}
+        tips = tc.wake_advice(info, self.MACHINE)
+        self.assertTrue(any("tailchat setup" in t for t in tips))
+        self.assertTrue(any("aa:bb:cc:dd:ee:ff" in t and "02:00:5e:10:00:02" in t for t in tips))
+
+    def test_advice_for_a_ready_machine_says_the_rest_is_up_to_wi_fi(self):
+        info = {"os": "darwin", "wake_on_network": True, "mac": "02:00:5e:10:00:02"}
+        tips = tc.wake_advice(info, self.MACHINE)
+        self.assertEqual(len(tips), 1)
+        self.assertIn("Keep awake", tips[0])

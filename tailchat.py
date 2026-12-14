@@ -15,6 +15,7 @@
   tailchat power <name> <act>     same as `tailchat <act> <name>`
   tailchat local <act>            act on this machine (what ssh runs on the target)
   tailchat wol <mac> [broadcast]  send a Wake-on-LAN packet from this machine
+  tailchat check <name>           why a machine will not wake (run while it is awake)
   tailchat setup                  once per Mac or Linux box: passwordless power commands + wake address
 
 <name> is a machine name from `tailchat list`, its ssh target, or `local`. <chat> is a herdr agent name or
@@ -168,17 +169,79 @@ def wake(m: dict, run, sleep=time.sleep, now=time.monotonic, timeout=90):
         return False, (f"{m['label']} is asleep and has no wake address; "
                        f"add one: tailchat add {m['label']} {m['target']} --wol <mac address>")
     bcast = m.get("broadcast")
-    sent = run(remote_argv(m["via"], ["wol", m["wol"], *([bcast] if bcast else [])])) if m.get("via") \
-        else send_wol(m["wol"], bcast)
-    if sent != 0:
+
+    def send() -> int:
+        return run(remote_argv(m["via"], ["wol", m["wol"], *([bcast] if bcast else [])])) if m.get("via") \
+            else send_wol(m["wol"], bcast)
+
+    if send() != 0:
         return False, f"could not send the wake packet via {m.get('via') or 'this machine'}"
-    deadline = now() + timeout
+    last = now()
+    deadline = last + timeout
     while now() < deadline:
         sleep(5)
         if run(probe_argv(m["target"])) == 0:
             run(remote_argv(m["target"], ["local", "wake"]))
             return True, f"{m['label']} woke up"
-    return False, f"{m['label']} did not wake within {timeout}s (Wi-Fi Macs often ignore wake packets; use Keep awake)"
+        if now() - last >= 15 and now() < deadline:  # one packet is easily lost, and a Mac only listens for a moment
+            send()
+            last = now()
+    return False, (f"{m['label']} did not wake within {timeout}s. Next time it is awake run "
+                   f"`tailchat check {m['label']}` to find out why (Wi-Fi Macs often ignore wake packets; "
+                   "use Keep awake)")
+
+
+def local_info() -> dict:
+    """What `tailchat check` needs to know about this machine's wake readiness."""
+    os_name = system()
+    info = {"os": os_name, "wake_on_network": None, "mac": None}
+    if os_name == "darwin":
+        pm = subprocess.run([PMSET, "-g"], capture_output=True, text=True).stdout
+        hit = re.search(r"\bwomp\s+(\d)", pm)
+        info["wake_on_network"] = (hit.group(1) == "1") if hit else None
+        eth = subprocess.run(["ifconfig", "en0"], capture_output=True, text=True).stdout
+        hw = re.search(r"ether ([0-9a-f:]{17})", eth)
+        info["mac"] = hw.group(1) if hw else None
+    elif os_name == "linux":
+        hit = re.match(r"[0-9a-f:]{17}", _lan_mac())
+        info["mac"] = hit.group(0) if hit else None
+    return info
+
+
+def wake_advice(info: dict, m: dict) -> list:
+    tips = []
+    if info.get("wake_on_network") is False:
+        tips.append(f"wake on network is OFF on {m['label']}: run `tailchat setup` on it once (it asks for its password)")
+    mac, wol = info.get("mac"), m.get("wol")
+    if mac and not wol:
+        tips.append(f"{m['label']} has no wake address yet: tailchat add {m['label']} {m['target']} --wol {mac}")
+    elif mac and wol and mac.lower() != wol.lower():
+        tips.append(f"its main network card is {mac} but tailchat sends to {wol}: "
+                    f"tailchat add {m['label']} {m['target']} --wol {mac}  (ignore this if you wake it on another adapter)")
+    if not tips:
+        tips.append("settings look right. If it still will not wake, a MacBook on Wi-Fi ignores wake packets "
+                    f"with the lid closed: use Keep awake (`tailchat rest {m['label']}`) before you leave"
+                    if info.get("os") == "darwin" else
+                    "settings look right. Check Wake-on-LAN in the BIOS and the network adapter's power settings")
+    return tips
+
+
+def check(m: dict) -> tuple:
+    if m["target"] is None:
+        info = local_info()
+    else:
+        try:
+            r = subprocess.run(remote_argv(m["target"], ["local", "check"]), stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True)
+        except ValueError as e:
+            return False, f"{m['label']}: {e}"
+        try:
+            info = json.loads(r.stdout)
+        except ValueError:
+            state = probe(m["target"])
+            return False, (f"{m['label']}: cannot check while it is {state}; wake it first" if state != "awake"
+                           else f"{m['label']}: update tailchat there (git pull), it is too old for check")
+    return True, "\n".join(f"{m['label']}: {t}" for t in wake_advice(info, m))
 
 
 def send_wol(mac: str, addr=None, port: int = 9) -> int:
@@ -187,8 +250,19 @@ def send_wol(mac: str, addr=None, port: int = 9) -> int:
     addr = str(ipaddress.IPv4Address(addr)) if addr else "255.255.255.255"  # ValueError on a name or typo
     if system() == "wsl":  # the WSL VM sits behind NAT; Windows owns the LAN
         hexed = ",".join(f"0x{b:02x}" for b in packet)
-        ps = (f"$u=New-Object System.Net.Sockets.UdpClient; $u.EnableBroadcast=$true; [byte[]]$p={hexed}; "
-              f"[void]$u.Send($p,$p.Length,'{addr}',{port}); $u.Close()")
+        # send from every real adapter, to the target and to its own LAN broadcast: Windows with a VPN or
+        # virtual switches otherwise sends a lone 255.255.255.255 out of whichever adapter it likes
+        ps = (f"[byte[]]$p={hexed}; $t='{addr}'; $n=0\n"
+              "foreach ($a in Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '169.254*' "
+              "-and $_.IPAddress -notlike '127.*' -and $_.PrefixLength -lt 32 }) {\n"
+              "  $b=[Net.IPAddress]::Parse($a.IPAddress).GetAddressBytes(); $d=@()\n"
+              "  for ($i=0; $i -lt 4; $i++) { $k=[Math]::Min(8,[Math]::Max(0,$a.PrefixLength-8*$i)); "
+              "$d+=[byte]($b[$i] -bor (255 -bxor ((255 -shl (8-$k)) -band 255))) }\n"
+              "  try { $u=New-Object Net.Sockets.UdpClient (New-Object Net.IPEndPoint ([Net.IPAddress]::Parse($a.IPAddress)),0)\n"
+              "    $u.EnableBroadcast=$true\n"
+              f"    foreach ($to in @($t,($d -join '.'))) {{ [void]$u.Send($p,$p.Length,$to,{port}) }}\n"
+              "    $u.Close(); $n++ } catch {}\n}\n"
+              "if ($n -eq 0) { exit 1 }")
         try:
             return subprocess.call([WIN + "/WindowsPowerShell/v1.0/powershell.exe", "-NoProfile", "-Command", ps])
         except OSError:  # Windows interop turned off
@@ -797,6 +871,11 @@ def main(argv):
         ok, msg = act(find(rest[0]), rest[1])
     elif cmd in ACTIONS and len(rest) == 1:  # `tailchat wake lab`
         ok, msg = act(find(rest[0]), cmd)
+    elif cmd == "check" and len(rest) == 1:
+        ok, msg = check(find(rest[0]))
+    elif cmd == "local" and rest == ["check"]:
+        print(json.dumps(local_info()))
+        return
     elif cmd == "local" and len(rest) == 1:
         ok, msg = run_local(rest[0]) if rest[0] in ACTIONS else (False, f"unknown action {rest[0]!r}")
     elif cmd == "wol" and len(rest) in (1, 2):
