@@ -1,4 +1,5 @@
 """Unit tests for tailchat power. Run: python3 -m unittest discover -s tests"""
+import os
 import importlib.util
 import pathlib
 import unittest
@@ -160,3 +161,54 @@ class Wake(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RemoteFailureNamesTheMachine(unittest.TestCase):
+    def test_a_refusal_from_another_machine_says_which_machine_needs_setup(self):
+        hint = "power commands need `tailchat setup` once on this Mac (it asks for its password)"
+        real = tc.subprocess.run
+        tc.subprocess.run = lambda *a, **k: tc.subprocess.CompletedProcess(a[0], 1, hint + "\n", "")
+        try:  # ssh is the external boundary; the remote's own reply is what we fake
+            ok, msg = tc.act({"label": "mac2", "target": "studio", "wol": None, "via": None}, "rest")
+        finally:
+            tc.subprocess.run = real
+        self.assertFalse(ok)
+        self.assertEqual(msg, "mac2: " + hint)
+
+
+class BrokenConfig(unittest.TestCase):
+    def test_a_config_that_is_not_an_object_of_objects_stops_with_its_path_not_a_traceback(self):
+        import tempfile
+        for body in ('["x"]', '{"mac": "02:00:5e:10:00:01"}'):
+            with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+                f.write(body)
+            real, tc.CONFIG = tc.CONFIG, f.name
+            try:
+                with self.assertRaises(SystemExit) as e:
+                    tc.load()
+            finally:
+                tc.CONFIG = real
+                os.unlink(f.name)
+            self.assertIn(f.name, str(e.exception.code), body)
+
+
+class BadWakeSettings(unittest.TestCase):
+    def wake_with(self, wol, via):
+        real = tc._shell
+        tc._shell = lambda argv: 255  # ssh is the boundary: the machine is asleep
+        try:
+            return tc.act({"label": "mac2", "target": "studio", "wol": wol, "via": via}, "wake")
+        finally:
+            tc._shell = real
+
+    def test_a_typo_in_the_wake_address_is_reported_instead_of_crashing_the_popup_worker(self):
+        self.assertEqual(self.wake_with("zz", None), (False, "mac2: not a MAC address: 'zz'"))
+
+    def test_a_relay_that_looks_like_an_ssh_option_is_refused_before_anything_runs(self):
+        ok, msg = self.wake_with("02:00:5e:10:00:02", "-oProxyCommand=touch /tmp/x")
+        self.assertFalse(ok)
+        self.assertIn("unsafe", msg)
+
+    def test_an_unsafe_herdr_target_is_refused_for_every_action_not_only_wake(self):
+        ok, msg = tc.act({"label": "evil", "target": "-oProxyCommand=x", "wol": None, "via": None}, "sleep")
+        self.assertEqual((ok, msg), (False, "evil: unsafe ssh target: '-oProxyCommand=x'"))

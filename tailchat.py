@@ -182,9 +182,13 @@ def act(m: dict, action: str) -> tuple:
         return False, f"unknown action {action!r}"
     if m["target"] is None:
         return run_local(action)
-    if action == "wake":
-        return wake(m, run=_shell)
-    return _remote(m["target"], action)
+    try:
+        if action == "wake":
+            return wake(m, run=_shell)
+        ok, msg = _remote(m["target"], action)
+    except ValueError as e:  # a bad target, wake address or relay must not kill the popup worker
+        return False, f"{m['label']}: {e}"
+    return ok, f"{m['label']}: {msg}"  # the reply says "this machine"; name which one
 
 
 def load() -> list:
@@ -201,6 +205,8 @@ def load() -> list:
         config = {}
     except ValueError as e:
         sys.exit(f"{CONFIG}: {e}")
+    if not isinstance(config, dict) or not all(isinstance(v, dict) for v in config.values()):
+        sys.exit(f'{CONFIG}: expected {{"<machine>": {{"wol": "<mac address>", "via": "<ssh target>"}}}}')
     return [{"label": "this machine", "target": None, "wol": None, "via": None}] + machines(herdr_list, config)
 
 
