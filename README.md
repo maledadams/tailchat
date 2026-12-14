@@ -1,14 +1,37 @@
 # tailchat
 
-**Right-click a machine in your terminal and wake it up.** Or put it to sleep,
-keep it running with the lid closed, restart it or shut it down, from any
-other machine you own.
+**Connect every computer you own over Tailscale, and the AI chats running on
+them.** See every Claude Code (or Codex, or any herdr agent) chat on every
+machine, send one a message from another machine and get its answer back, and
+wake, sleep or restart the machine it runs on.
+
+Each machine keeps its own login. Run your work Claude account on the laptop
+and your personal one on the desktop, and the chats still talk to each other.
 
 tailchat is a mod for [herdr](https://herdr.dev), the terminal workspace
-manager built for AI coding agents. herdr already links your laptops and
-desktops over SSH (Tailscale, LAN, anything). tailchat adds the missing
-piece: power control. Your agents keep running on the MacBook in your bag,
-and you can wake it from the desktop at home, or from anywhere you can SSH into one of your machines.
+manager built for AI coding agents. It does three things:
+
+1. **Connects your machines** over your tailnet (Tailscale) with plain SSH
+   keys. No server, no account, no open ports.
+2. **Connects the chats:** `tailchat chats` lists every chat on every
+   machine; `tailchat tell mac api "run the tests"` sends one a message
+   and prints its answer. Your agents can use it too, so a chat on one
+   machine can ask a chat on another.
+3. **Controls power:** right-click a machine to wake it, keep it running
+   with the lid closed, sleep, restart or shut it down.
+
+```
+$ tailchat chats
+local        w1:p1     working   Refactor auth
+mac          api   idle      Migrate to Postgres
+mac          w8:p4     idle      Calendar sync
+studio       -         asleep / offline
+
+$ tailchat tell mac api "Are the tests green? One line."
+Yes: 214 passed, 0 failed.
+```
+
+The power popup (`prefix+m`):
 
 ```
  Machines
@@ -24,6 +47,9 @@ and you can wake it from the desktop at home, or from anywhere you can SSH into 
  right-click or Enter: actions · q: close
 ```
 
+- **Different accounts, one network:** every chat runs on its own machine
+  under that machine's login; tailchat only carries the message and reads
+  the answer back from that chat's own transcript.
 - **One key:** `prefix+m` in herdr opens the popup. Right-click (two-finger
   tap on a trackpad) a machine, or select it and press Enter.
 - **Any machine to any machine:** macOS, Linux and Windows (through WSL).
@@ -46,11 +72,16 @@ on each machine. It installs tailchat into *your* herdr setup, whatever
 terminal you use, and checks it works.
 
 ```text
-Install tailchat (https://github.com/maledadams/tailchat), a herdr mod for
-waking, sleeping and restarting my machines, on this machine. Steps:
+Install tailchat (https://github.com/maledadams/tailchat), a herdr mod that
+connects my machines and their AI chats over Tailscale and controls their
+power, on this machine. Steps:
 
 1. Check herdr 0.9+ is installed (`herdr --version`) and list the machines
    herdr links (`herdr machine list`). If herdr is missing, stop and tell me.
+   Check Tailscale is up (`tailscale status`) and that I can `ssh` to each
+   of my other machines with a key and no password. For any of my machines
+   herdr doesn't list yet, link it with
+   `herdr machine add <ssh-target> --label <short-name>`.
 2. Check `python3` is 3.9 or newer. On a Mac without it, tell me to run
    `xcode-select --install` and stop.
 3. Clone the repo to ~/tailchat (or `git pull` if it is already there) and
@@ -62,6 +93,7 @@ waking, sleeping and restarting my machines, on this machine. Steps:
    Then run `herdr config check` and `herdr server reload-config`.
 6. Run `tailchat list`. For each machine that is not "awake", tell me why
    (the state says it: asleep, ssh login refused, unknown host key, ...).
+   Then run `tailchat chats` and show me the chats it found.
 7. On macOS: tell me to run `tailchat setup` myself (it needs my password),
    and note the wake address it prints.
 8. If I want to wake sleeping machines, help me write
@@ -74,10 +106,29 @@ Do not change anything else in my herdr or terminal config.
 
 ## Install by hand
 
-You need herdr 0.9+ with your machines already linked
-(`herdr machine list` shows them), and Python 3.9+ on each machine.
+You need herdr 0.9+ and Python 3.9+ on each machine.
 
-Do this on **every** machine you want to control or control from:
+### Connect the machines
+
+Once per machine:
+
+1. Install [Tailscale](https://tailscale.com/download) and sign in to the
+   same tailnet. Each machine can use a different Claude account; only the
+   tailnet is shared.
+2. Turn on SSH (macOS: System Settings > General > Sharing > Remote Login;
+   Linux/WSL: `sudo apt install openssh-server`).
+3. From every machine, copy your key to every other one:
+   `ssh-copy-id <user>@<tailscale-name>`. Then turn off SSH password login
+   on each (`PasswordAuthentication no` in `/etc/ssh/sshd_config`), so
+   only your keys get in, even if you share the tailnet.
+4. Link them in herdr, in both directions:
+   `herdr machine add <user>@<tailscale-name> --label mac`.
+
+`herdr machine list` now shows them, and herdr's sidebar shows their chats.
+
+### Install tailchat
+
+Do this on **every** machine you want to reach or reach from:
 
 1. Clone and install:
    ```sh
@@ -138,6 +189,25 @@ Keep awake is macOS only for now.
 
 ## Use
 
+### Chats
+
+| You want | Shell |
+|---|---|
+| Every chat on every machine | `tailchat chats` |
+| Send a chat a message and get its answer | `tailchat tell mac api "run the tests"` |
+| Read a chat's latest answer, sending nothing | `tailchat last mac api` |
+
+A chat is named by its herdr name, or by its pane id (`w9:p8`) until you
+give it one with `herdr agent rename w9:p8 api`. `tell` waits up to
+10 minutes; a longer job keeps running, and `tailchat last` gets the answer
+when it's done. A chat waiting for a permission prompt has to be answered
+on its own machine; `tell` says so instead of waiting.
+
+To let your agents use it, tell them in their instructions: "To ask the
+chat on another machine, run `tailchat chats`, then `tailchat tell`."
+
+### Power
+
 | You want | Popup | Shell |
 |---|---|---|
 | See who's up | `prefix+m` | `tailchat list` |
@@ -179,6 +249,11 @@ network. Keep awake runs on battery too, so plug in for long stretches.
 
 - Every command goes over the SSH access you already gave herdr. tailchat
   opens no ports and runs no daemon.
+- Anyone who can SSH into a machine as you can message its chats, and those
+  chats act with your permissions there. Keep SSH key-only, and don't share
+  your tailnet with people you wouldn't hand a terminal.
+- A message travels as a single argument to herdr, never through a shell,
+  and session ids are checked before a transcript is read.
 - Machine names, SSH targets and wake addresses are checked against a strict
   allowlist before anything runs, so a hostile `machines.json` or herdr label
   can't inject SSH options or shell.

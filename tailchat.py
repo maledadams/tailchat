@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
-"""tailchat: wake, rest, sleep, restart or shut down the machines herdr links, from any of them.
+"""tailchat: connect the herdr machines on your tailnet, their chats and their power, from any of them.
 
-  tailchat                      popup (herdr prefix+m): right-click or Enter on a machine
-  tailchat power <name> <act>   act on a herdr machine by label or ssh target
-  tailchat list                 herdr machines and whether they answer
-  tailchat local <act>          act on this machine (what ssh runs on the target)
-  tailchat wol <mac>            send a Wake-on-LAN packet from this machine
-  tailchat setup                once per Mac: passwordless power commands + wake on network
+  tailchat                        popup (herdr prefix+m): right-click or Enter on a machine
+  tailchat chats                  every agent chat on every machine, whatever account it runs on
+  tailchat tell <name> <chat> <message>
+                                  send a chat a message, wait, print its answer
+  tailchat last <name> <chat>     print a chat's latest answer without sending anything
+  tailchat power <name> <act>     act on a herdr machine by label or ssh target
+  tailchat list                   herdr machines and whether they answer
+  tailchat local <act>            act on this machine (what ssh runs on the target)
+  tailchat wol <mac>              send a Wake-on-LAN packet from this machine
+  tailchat setup                  once per Mac: passwordless power commands + wake on network
 
+<name> is a herdr machine label, its ssh target, or `local`. <chat> is a herdr agent name or pane id
+(see `tailchat chats`; name one with `herdr agent rename <pane> <name>`).
 Actions: wake, rest (keep running, screen off), sleep, restart, shutdown.
 Wake addresses: ~/.config/tailchat/machines.json, e.g. {"mac": {"wol": "02:00:..", "via": "home-pc"}}
 """
@@ -82,7 +88,8 @@ def machines(herdr_list: list, config: dict) -> list:
         label = m.get("label") or m["target"]
         extra = config.get(label) or config.get(m["target"]) or {}
         via = extra.get("via")
-        out.append({"label": label, "target": m["target"], "wol": extra.get("wol"),
+        out.append({"label": label, "target": m["target"], "herdr": m.get("label") or m.get("id"),
+                    "wol": extra.get("wol"),
                     "via": by_label.get(via, via)})  # a relay may be named by its herdr label
     return out
 
@@ -288,7 +295,8 @@ def load(warn=lambda msg: print(f"tailchat: {msg}", file=sys.stderr)) -> list:
         sys.exit(f"{CONFIG}: {e}")
     if not isinstance(config, dict) or not all(isinstance(v, dict) for v in config.values()):
         sys.exit(f'{CONFIG}: expected {{"<machine>": {{"wol": "<mac address>", "via": "<ssh target>"}}}}')
-    return [{"label": "this machine", "target": None, "wol": None, "via": None}] + machines(herdr_list, config)
+    return [{"label": "this machine", "target": None, "herdr": None, "wol": None, "via": None}] + \
+        machines(herdr_list, config)
 
 
 def find(name: str) -> dict:
@@ -296,6 +304,145 @@ def find(name: str) -> dict:
         if name in (m["label"], m["target"]) or (name == "local" and m["target"] is None):
             return m
     sys.exit(f"no herdr machine called {name!r}; see `tailchat list`")
+
+
+# ---------- chats: every agent chat on every machine, each signed in to its own account ----------
+
+TELL_TIMEOUT = 600  # seconds a message may run before `tell` hands back and points to `last`
+_SID = re.compile(r"^[A-Za-z0-9-]+$")
+_OFFLINE = ("ssh:", "Connection timed out", "Connection refused", "No route to host",
+            "Could not resolve hostname", "Operation timed out", "Network is unreachable")
+
+
+def herdr_argv(m: dict, *args) -> list:
+    herdr = herdr_bin()
+    if herdr is None:
+        raise FileNotFoundError("herdr not found on this machine; install it from https://herdr.dev")
+    return [herdr, *(["--machine", m["herdr"]] if m["target"] is not None else []), *args]
+
+
+def _herdr(m: dict, *args):
+    """(json or None, combined text) for one herdr call; herdr carries it to the machine itself."""
+    r = subprocess.run(herdr_argv(m, *args), stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    for out in (r.stdout, r.stderr):  # herdr writes errors as JSON on stderr
+        try:
+            return json.loads(out), out
+        except ValueError:
+            pass
+    return None, (r.stdout + r.stderr).strip()
+
+
+def _failure(m: dict, data, text: str, chat: str = "") -> str:
+    if data and data.get("error"):
+        err = data["error"]
+        if err.get("code") == "timeout":
+            return (f"{chat} on {m['label']} is still working; read its answer later with: "
+                    f"tailchat last {m['herdr'] or 'local'} {chat}")
+        return f"{m['label']}: {err.get('message') or err.get('code')}"
+    if any(s in text for s in _OFFLINE):
+        return f"{m['label']} is asleep or offline"
+    return f"{m['label']}: {(text.splitlines() or ['herdr gave no answer'])[0][:200]}"
+
+
+def last_reply(lines) -> str:
+    """The chat's answer to its latest prompt, from Claude Code transcript lines (JSONL)."""
+    texts = []
+    for raw in lines:
+        try:
+            d = json.loads(raw)
+        except ValueError:  # the chat may be mid-write on the last line
+            continue
+        if not isinstance(d, dict) or d.get("isSidechain") or d.get("isMeta"):
+            continue
+        content = (d.get("message") or {}).get("content")
+        blocks = [{"type": "text", "text": content}] if isinstance(content, str) else (content or [])
+        said = [b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"]
+        if d.get("type") == "user" and said:  # a tool result is also "user", but carries no text block
+            texts = []
+        elif d.get("type") == "assistant":
+            texts += [t for t in said if t.strip()]
+    return "\n\n".join(texts)
+
+
+def transcript_reply(sid: str, root=None):
+    if not _SID.match(sid or ""):
+        raise ValueError(f"unsafe session id: {sid!r}")
+    import glob
+    roots = [root] if root else ([os.environ["CLAUDE_CONFIG_DIR"]] if os.environ.get("CLAUDE_CONFIG_DIR")
+                                 else glob.glob(os.path.expanduser("~/.claude*")))  # one dir per account
+    for r in roots:
+        for path in glob.glob(os.path.join(r, "projects", "*", sid + ".jsonl")):
+            with open(path, encoding="utf-8", errors="replace") as f:
+                return last_reply(f)
+    return None
+
+
+def _reply(m: dict, chat: str, agent: dict) -> str:
+    session = agent.get("agent_session") or {}
+    if agent.get("agent") == "claude" and session.get("kind") == "id":
+        sid = session.get("value") or ""
+        if m["target"] is None:
+            text = transcript_reply(sid)
+        else:  # the transcript lives on the machine that runs the chat
+            r = subprocess.run(remote_argv(m["target"], ["_reply", sid]), stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True)
+            text = r.stdout.strip() if r.returncode == 0 else None
+        if text:
+            return text
+    _, screen = _herdr(m, "agent", "read", chat, "--source", "recent-unwrapped", "--lines", "40")
+    return screen  # not Claude, or no transcript to read: show what the chat shows
+
+
+def _answer(m: dict, chat: str, data, text: str) -> tuple:
+    if not data or data.get("error"):
+        return False, _failure(m, data, text, chat)
+    agent = (data.get("result") or {}).get("agent") or {}
+    if agent.get("agent_status") == "blocked":
+        return False, f"{chat} on {m['label']} is waiting for approval; answer it in that chat"
+    return True, _reply(m, chat, agent)
+
+
+def tell(m: dict, chat: str, message: str) -> tuple:
+    if not message.strip():
+        return False, "nothing to send"
+    try:
+        data, text = _herdr(m, "agent", "prompt", chat, message, "--wait", "--timeout", str(TELL_TIMEOUT * 1000))
+        return _answer(m, chat, data, text)
+    except (OSError, ValueError) as e:
+        return False, str(e)
+
+
+def last(m: dict, chat: str) -> tuple:
+    try:
+        return _answer(m, chat, *_herdr(m, "agent", "get", chat))
+    except (OSError, ValueError) as e:
+        return False, str(e)
+
+
+def chat_rows(label: str, out: str) -> list:
+    try:
+        data = json.loads(out)
+    except ValueError:
+        data = None
+    if not data or data.get("error"):
+        why = "asleep / offline" if any(s in out for s in _OFFLINE) else \
+            ((data or {}).get("error") or {}).get("message") or (out.splitlines() or ["no answer"])[0][:60]
+        return [(label, "-", why, "")]
+    return [(label, a.get("name") or a.get("pane_id", "?"), a.get("agent_status", "?"),
+             a.get("terminal_title_stripped") or a.get("cwd") or "")
+            for a in (data.get("result") or {}).get("agents", [])]
+
+
+def chats() -> list:
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one(m):
+        try:
+            return chat_rows(m["herdr"] or "local", _herdr(m, "agent", "list")[1])
+        except OSError as e:
+            return [(m["herdr"] or "local", "-", str(e), "")]
+    with ThreadPoolExecutor(max_workers=16) as pool:  # a sleeping machine costs one ssh timeout, not one each
+        return [row for rows in pool.map(one, load()) for row in rows]
 
 
 def setup():
@@ -482,7 +629,21 @@ def main(argv):
         for m, state in zip(ms, states):
             print(f"{m['label']:<14} {m['target'] or '-':<22} {state}")
         return
-    if cmd == "power" and len(rest) == 2:
+    if cmd == "chats":
+        for row in chats():
+            print("{:<12} {:<18} {:<18} {}".format(*row))
+        return
+    if cmd == "tell" and len(rest) >= 3:
+        ok, msg = tell(find(rest[0]), rest[1], " ".join(rest[2:]))
+    elif cmd == "last" and len(rest) == 2:
+        ok, msg = last(find(rest[0]), rest[1])
+    elif cmd == "_reply" and len(rest) == 1:  # run over ssh by `tell` on another machine
+        try:
+            text = transcript_reply(rest[0])
+        except ValueError as e:
+            sys.exit(str(e))
+        ok, msg = bool(text), text or ""
+    elif cmd == "power" and len(rest) == 2:
         ok, msg = act(find(rest[0]), rest[1])
     elif cmd == "local" and len(rest) == 1:
         ok, msg = run_local(rest[0]) if rest[0] in ACTIONS else (False, f"unknown action {rest[0]!r}")
