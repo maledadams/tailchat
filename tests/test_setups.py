@@ -347,3 +347,27 @@ class SetupTellsYouEverything(unittest.TestCase):
         text = "\n".join(tc.setup_report({"os": "linux", "wake_on_network": None, "mac": "aa:bb:cc:dd:ee:ff"}))
         self.assertIn("ethtool", text)
         self.assertIn("BIOS", text)
+
+
+class MacAddressPitfalls(unittest.TestCase):
+    # (Lucia, 2026-12-14) Terminal.app on macOS 15 got 02:00:00:00:00:00 from ifconfig; setup printed it as the wake address.
+    def test_the_all_zero_placeholder_macos_gives_privacy_limited_apps_is_never_a_wake_address(self):
+        ifc = "\tether 02:00:00:00:00:00\n"
+        ns = "Ethernet Address: 9c:58:84:09:68:4b (Device: en0)\n"
+        self.assertEqual(tc.pick_mac(ifc, ns), "9c:58:84:09:68:4b")
+        self.assertIsNone(tc.pick_mac(ifc, ""))
+
+    def test_a_real_address_from_ifconfig_wins_over_the_hardware_one(self):
+        ifc = "\tether 2e:71:0b:69:ea:99\n"
+        ns = "Ethernet Address: 9c:58:84:09:68:4b (Device: en0)\n"
+        self.assertEqual(tc.pick_mac(ifc, ns), "2e:71:0b:69:ea:99")
+
+    def test_a_private_wifi_address_is_flagged_because_it_can_change_and_break_wake(self):
+        text = "\n".join(tc.setup_report({"os": "darwin", "wake_on_network": True, "mac": "2e:71:0b:69:ea:99"}))
+        self.assertIn("Private Wi-Fi Address", text)
+        plain = "\n".join(tc.setup_report({"os": "darwin", "wake_on_network": True, "mac": "9c:58:84:09:68:4b"}))
+        self.assertNotIn("Private Wi-Fi Address", plain)
+
+    def test_no_readable_address_says_so_instead_of_printing_nothing(self):
+        text = "\n".join(tc.setup_report({"os": "darwin", "wake_on_network": True, "mac": None}))
+        self.assertIn("could not read", text)

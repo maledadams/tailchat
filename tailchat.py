@@ -200,8 +200,8 @@ def local_info() -> dict:
         hit = re.search(r"\bwomp\s+(\d)", pm)
         info["wake_on_network"] = (hit.group(1) == "1") if hit else None
         eth = subprocess.run(["ifconfig", "en0"], capture_output=True, text=True).stdout
-        hw = re.search(r"ether ([0-9a-f:]{17})", eth)
-        info["mac"] = hw.group(1) if hw else None
+        ns = subprocess.run(["networksetup", "-getmacaddress", "en0"], capture_output=True, text=True).stdout
+        info["mac"] = pick_mac(eth, ns)
     elif os_name == "linux":
         hit = re.match(r"[0-9a-f:]{17}", _lan_mac())
         info["mac"] = hit.group(0) if hit else None
@@ -629,10 +629,25 @@ def polkit_rule(user: str) -> str:
             "    return polkit.Result.YES;\n});\n")
 
 
+def pick_mac(ifconfig_out: str, networksetup_out: str):
+    """en0's address. macOS hands privacy-limited apps (Terminal without Location access) the placeholder
+    02:00:00:00:00:00; then fall back to the hardware address networksetup reports."""
+    for text, pat in ((ifconfig_out, r"ether ([0-9a-f:]{17})"), (networksetup_out, r"Ethernet Address: ([0-9a-f:]{17})")):
+        hit = re.search(pat, text)
+        if hit and hit.group(1) != "02:00:00:00:00:00":
+            return hit.group(1)
+    return None
+
+
 def setup_report(info: dict) -> list:
     """What `tailchat setup` tells you when it is done, for the OS it ran on."""
     os_name, mac, won = info.get("os"), info.get("mac"), info.get("wake_on_network")
-    addr = [f"wake address of this machine: {mac}", f"  on your other machines run: tailchat add <name> <ssh target> --wol {mac}"] if mac else []
+    addr = [f"wake address of this machine: {mac}", f"  on your other machines run: tailchat add <name> <ssh target> --wol {mac}"] if mac else \
+        ["could not read this machine's wake address; "
+         + ("find it in System Settings > Network > Details > Hardware" if os_name == "darwin" else "find it with `ip link`")]
+    if mac and os_name == "darwin" and int(mac[:2], 16) & 2:  # locally administered: Private Wi-Fi Address
+        addr.append("this is a Private Wi-Fi Address, and macOS can change it, which breaks wake. For a steady "
+                    "one: System Settings > Wi-Fi > your network > Details > Private Wi-Fi Address: Fixed or Off")
     if os_name == "darwin":
         return (["power commands without a password: ready",
                  "wake on network: on" if won else "wake on network is still OFF: run `sudo pmset -a womp 1` and check the output"]

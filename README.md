@@ -180,7 +180,9 @@ be true:
    ```
    Find the MAC: Mac and Linux, `tailchat setup` prints it; Windows,
    `ipconfig /all` ("Physical Address"); Linux, `ip link`. For a desktop use
-   the Ethernet MAC. A laptop's Wi-Fi MAC works only on some.
+   the Ethernet MAC. A laptop's Wi-Fi MAC works only on some. A Mac's
+   *Private Wi-Fi Address* (starts with 2, 6, a or e in its second digit) can change; set it to Fixed or Off
+   for that network in System Settings > Wi-Fi > Details, or wake will use a stale address.
 2. **The machine is set to wake on the network:**
    - **Mac:** `tailchat setup` turns it on (`pmset womp 1`). Run it on each Mac.
    - **Linux:** `sudo ethtool -s <iface> wol g`, and the BIOS "Wake on LAN" option.
