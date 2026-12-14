@@ -80,12 +80,18 @@ def walk(k, start, end, busy, present, grace, can_sleep):
     return out
 
 
+def slept_then_woke(k, t, present=False, can_sleep=True):
+    """The watcher polled at t-100, the machine slept, and the next poll is at t: a wake."""
+    k.step(t - 100, False, False, 120, can_sleep)
+    return k.step(t, False, present, 120, can_sleep)
+
+
 class WhenToSleep(unittest.TestCase):
     GRACE = 120
 
     def test_activity_keeps_it_up_and_it_sleeps_grace_seconds_after_the_last_one(self):
         k = tc.Keeper(0)
-        k.step(1000, False, False, self.GRACE, True)  # a long sleep passed: woken by tailchat
+        slept_then_woke(k, 1000)  # a long sleep passed: woken by tailchat
         self.assertEqual(walk(k, 1010, 1030, True, False, self.GRACE, True), (True, False))  # task running to 1030
         self.assertEqual(walk(k, 1040, 1140, False, False, self.GRACE, True), (True, False))  # 110 s after the last
         self.assertEqual(k.step(1150, False, False, self.GRACE, True), (False, True))  # 120 s: back to sleep
@@ -93,12 +99,12 @@ class WhenToSleep(unittest.TestCase):
 
     def test_a_wake_with_no_activity_still_stays_up_for_the_grace_so_you_can_log_in(self):
         k = tc.Keeper(0)
-        self.assertEqual(k.step(1000, False, False, self.GRACE, True), (True, False))
+        self.assertEqual(slept_then_woke(k, 1000), (True, False))
         self.assertEqual(walk(k, 1010, 1100, False, False, self.GRACE, True), (True, False))
 
     def test_a_person_at_the_machine_is_never_put_to_sleep(self):
         k = tc.Keeper(0)
-        k.step(1000, False, True, self.GRACE, True)  # lid opened by a person: not ours
+        slept_then_woke(k, 1000, present=True)  # lid opened by a person: not ours
         self.assertEqual(walk(k, 1010, 1500, False, False, self.GRACE, True), (False, False))
 
     def test_a_machine_nobody_woke_is_released_but_never_forced_to_sleep(self):
@@ -108,13 +114,20 @@ class WhenToSleep(unittest.TestCase):
 
     def test_keep_awake_mode_or_linux_never_force_a_sleep(self):
         k = tc.Keeper(0)
-        k.step(1000, False, False, self.GRACE, False)
+        slept_then_woke(k, 1000, can_sleep=False)
         self.assertEqual(walk(k, 1010, 1400, False, False, self.GRACE, False), (False, False))
 
     def test_a_clock_jump_while_busy_means_it_slept_mid_task_and_the_grace_starts_again(self):
         k = tc.Keeper(1000)
         k.step(1010, True, False, self.GRACE, True)
         self.assertEqual(k.step(5000, False, False, self.GRACE, True), (True, False))
+
+
+class StartingTheService(unittest.TestCase):
+    def test_starting_the_service_is_not_a_wake_so_it_never_puts_a_running_mac_to_sleep(self):
+        # found live: `tailchat watch` on a Mac nobody had woken counted its own first poll as a wake
+        k = tc.Keeper(0)
+        self.assertEqual(walk(k, 5000, 5300, False, False, 120, True), (False, False))
 
 
 class Settings(unittest.TestCase):
@@ -182,7 +195,7 @@ class WatcherLoop(unittest.TestCase):
         busy = [False]
         w = tc.Watcher(read_busy=lambda: busy[0], read_idle=lambda: 3600, hold=Hold(),
                        sleep_machine=lambda: log.append("sleep"), clock=lambda: t[0], can_sleep=lambda: True)
-        w.tick()                               # first tick: nothing known yet, wall clock gap from Keeper(0) = a wake
+        w.tick(); t[0] += 100; w.tick()        # a long gap: the machine slept and woke
         busy[0] = True; t[0] += 10; w.tick()
         busy[0] = False
         for _ in range(12):

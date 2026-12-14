@@ -700,10 +700,10 @@ class Keeper:
     """When to hold the machine awake and when to send it back to sleep. Pure: the clock is passed in."""
 
     def __init__(self, now):
-        self.last_active, self.prev, self.ours = now, now, False
+        self.last_active, self.prev, self.ours = now, None, False
 
     def step(self, now, busy, present, grace, can_sleep):
-        if now - self.prev > 3 * POLL:  # the clock jumped: the machine slept and just woke
+        if self.prev is not None and now - self.prev > 3 * POLL:  # the clock jumped: the machine slept and just woke
             self.last_active, self.ours = now, True
         self.prev = now
         if busy:
