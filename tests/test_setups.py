@@ -357,19 +357,19 @@ class MacAddressPitfalls(unittest.TestCase):
     # (Lucia, 2026-12-14) Terminal.app on macOS 15 got 02:00:00:00:00:00 from ifconfig; setup printed it as the wake address.
     def test_the_all_zero_placeholder_macos_gives_privacy_limited_apps_is_never_a_wake_address(self):
         ifc = "\tether 02:00:00:00:00:00\n"
-        ns = "Ethernet Address: 9c:58:84:09:68:4b (Device: en0)\n"
-        self.assertEqual(tc.pick_mac(ifc, ns), "9c:58:84:09:68:4b")
+        ns = "Ethernet Address: 00:aa:bb:00:00:01 (Device: en0)\n"
+        self.assertEqual(tc.pick_mac(ifc, ns), "00:aa:bb:00:00:01")
         self.assertIsNone(tc.pick_mac(ifc, ""))
 
     def test_a_real_address_from_ifconfig_wins_over_the_hardware_one(self):
-        ifc = "\tether 2e:71:0b:69:ea:99\n"
-        ns = "Ethernet Address: 9c:58:84:09:68:4b (Device: en0)\n"
-        self.assertEqual(tc.pick_mac(ifc, ns), "2e:71:0b:69:ea:99")
+        ifc = "\tether 2a:bb:cc:00:00:09\n"
+        ns = "Ethernet Address: 00:aa:bb:00:00:01 (Device: en0)\n"
+        self.assertEqual(tc.pick_mac(ifc, ns), "2a:bb:cc:00:00:09")
 
     def test_a_private_wifi_address_is_flagged_because_it_can_change_and_break_wake(self):
-        text = "\n".join(tc.setup_report({"os": "darwin", "wake_on_network": True, "mac": "2e:71:0b:69:ea:99"}))
+        text = "\n".join(tc.setup_report({"os": "darwin", "wake_on_network": True, "mac": "2a:bb:cc:00:00:09"}))
         self.assertIn("Private Wi-Fi Address", text)
-        plain = "\n".join(tc.setup_report({"os": "darwin", "wake_on_network": True, "mac": "9c:58:84:09:68:4b"}))
+        plain = "\n".join(tc.setup_report({"os": "darwin", "wake_on_network": True, "mac": "00:aa:bb:00:00:01"}))
         self.assertNotIn("Private Wi-Fi Address", plain)
 
     def test_no_readable_address_says_so_instead_of_printing_nothing(self):
@@ -386,17 +386,17 @@ class MachinesLearnEachOther(unittest.TestCase):
                 {"label": "off", "target": "o1", "wol": None}]
 
     def fetch(self, target):
-        return {"m1": {"mac": "AA:BB:CC:00:00:01"}, "p1": {"mac": "aa:bb:cc:00:00:02"}, "o1": None}[target]
+        return {"m1": {"mac": "00:AA:BB:00:00:01"}, "p1": {"mac": "00:aa:bb:00:00:02"}, "o1": None}[target]
 
     def test_it_learns_missing_addresses_and_fixes_stale_ones_of_machines_that_are_awake(self):
         self.assertEqual(tc.learn_wake_addresses(self.ms(), self.fetch),
-                         {"mac": "aa:bb:cc:00:00:01", "pc": "aa:bb:cc:00:00:02"})
+                         {"mac": "00:aa:bb:00:00:01", "pc": "00:aa:bb:00:00:02"})
 
     def test_a_machine_that_is_asleep_keeps_what_it_had(self):
         self.assertNotIn("off", tc.learn_wake_addresses(self.ms(), self.fetch))
 
     def test_an_address_that_is_already_right_is_not_rewritten_in_another_case(self):
-        ms = [{"label": "mac", "target": "m1", "wol": "aa:bb:cc:00:00:01"}]
+        ms = [{"label": "mac", "target": "m1", "wol": "00:aa:bb:00:00:01"}]
         self.assertEqual(tc.learn_wake_addresses(ms, self.fetch), {})
 
     def test_sync_saves_what_it_learned_and_keeps_the_relay_and_the_rest_of_each_entry(self):
@@ -404,10 +404,20 @@ class MachinesLearnEachOther(unittest.TestCase):
         self.addCleanup(setattr, tc, "CONFIG", real)
         tc._save({"mac": {"wol": "00:00:00:00:00:01", "via": "relay"}})
         tc.sync(self.ms(), self.fetch)
-        self.assertEqual(tc._config()["mac"], {"wol": "aa:bb:cc:00:00:01", "via": "relay"})
-        self.assertEqual(tc._config()["pc"], {"wol": "aa:bb:cc:00:00:02"})
+        self.assertEqual(tc._config()["mac"], {"wol": "00:aa:bb:00:00:01", "via": "relay"})
+        self.assertEqual(tc._config()["pc"], {"wol": "00:aa:bb:00:00:02"})
 
     def test_the_sync_command_runs_to_the_end_and_says_what_it_did(self):
         r = Home(herdr_machines=[]).run("sync")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("already has the right wake address", r.stdout)
+
+
+class WindowsAddressReadsItself(unittest.TestCase):
+    # (Lucia, 2026-12-14) A Windows or WSL PC had to be asked for its address by hand (ipconfig); now it tells the others.
+    def test_windows_prints_dashes_and_capitals_and_the_wake_address_is_lowercase_with_colons(self):
+        self.assertEqual(tc.windows_mac("00-AA-BB-00-00-03\r\n"), "00:aa:bb:00:00:03")
+
+    def test_anything_that_is_not_an_address_is_no_address(self):
+        for text in ("", "Get-NetAdapter : no match", "AA-BB-CC", "00-00-00-00-00-00"):
+            self.assertIsNone(tc.windows_mac(text), text)

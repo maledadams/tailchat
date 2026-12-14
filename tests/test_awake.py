@@ -272,7 +272,7 @@ class SetupDoesItAll(unittest.TestCase):
         tc.system = lambda: "darwin"
         tc.subprocess.call = lambda *a, **k: 0
         tc.install_watcher = lambda os_name: seen.append(os_name) or ""
-        tc.local_info = lambda: {"os": "darwin", "wake_on_network": True, "mac": "9c:58:84:09:68:4b",
+        tc.local_info = lambda: {"os": "darwin", "wake_on_network": True, "mac": "00:aa:bb:00:00:01",
                                  "watcher": True, "stay_minutes": 2}
         tc.ensure_path = lambda: ""
         out = io.StringIO()
@@ -302,8 +302,8 @@ class SetupDoesItAll(unittest.TestCase):
         self.assertIn("NOT running", out.getvalue())
 
     def test_a_machine_without_the_service_is_told_to_run_setup_by_check(self):
-        tips = tc.wake_advice({"os": "darwin", "wake_on_network": True, "mac": "9c:58:84:09:68:4b",
-                               "watcher": False}, {"label": "mac2", "wol": "9c:58:84:09:68:4b", "target": "x"})
+        tips = tc.wake_advice({"os": "darwin", "wake_on_network": True, "mac": "00:aa:bb:00:00:01",
+                               "watcher": False}, {"label": "mac2", "wol": "00:aa:bb:00:00:01", "target": "x"})
         self.assertTrue(any("tailchat setup" in t and "stay" in t for t in tips))
 
 

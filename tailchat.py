@@ -218,6 +218,8 @@ def local_info() -> dict:
             et = ""
         wo = re.search(r"Wake-on:\s*(\w+)", et)
         info["wake_on_network"] = ("g" in wo.group(1)) if wo else None
+    else:  # windows and wsl
+        info["mac"] = _windows_mac(os_name)
     return info
 
 
@@ -984,6 +986,26 @@ def install_watcher(os_name: str) -> str:
     except (OSError, ValueError) as e:
         return str(e)
     return "" if watcher_running(os_name) else "the service did not stay running; see ~/Library/Logs/tailchat-watch.log or `journalctl --user -u tailchat-watch`"
+
+
+def windows_mac(text: str):
+    """The address PowerShell prints (F8-54-...) as a wake address; None when it printed anything else."""
+    hit = re.fullmatch(r"\s*([0-9A-Fa-f]{2}(?:-[0-9A-Fa-f]{2}){5})\s*", text or "")
+    mac = hit.group(1).replace("-", ":").lower() if hit else None
+    return None if mac == "00:00:00:00:00:00" else mac
+
+
+def _windows_mac(os_name: str):
+    """The adapter Windows really uses (the one holding the default route), also from inside WSL."""
+    ps = "powershell.exe" if os_name == "windows" else shutil.which("powershell.exe") or \
+        "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+    cmd = ("(Get-NetAdapter -InterfaceIndex (Get-NetRoute -DestinationPrefix 0.0.0.0/0 | "
+           "Sort-Object RouteMetric | Select-Object -First 1).ifIndex).MacAddress")
+    try:
+        return windows_mac(subprocess.run([ps, "-NoProfile", "-Command", cmd], capture_output=True, text=True,
+                                          timeout=20).stdout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
 
 
 def pick_mac(ifconfig_out: str, networksetup_out: str):
