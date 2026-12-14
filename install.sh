@@ -3,14 +3,20 @@
 # Turn the mod off/on any time: herdr plugin disable tailchat / herdr plugin enable tailchat
 set -eu
 REPO=$(cd "$(dirname "$0")" && pwd)
+command -v herdr >/dev/null 2>&1 || { echo "tailchat is a herdr mod; install herdr first: https://herdr.dev" >&2; exit 1; }
 chmod +x "$REPO/tailchat.py"
 mkdir -p "$HOME/.local/bin"
 ln -sf "$REPO/tailchat.py" "$HOME/.local/bin/tailchat"
 herdr plugin link "$REPO"
-echo "Bind it in ~/.config/herdr/config.toml:"
-echo '  [[keys.command]]'
-echo '  key = "prefix+m"'
-echo '  type = "plugin_action"'
-echo '  command = "tailchat.machines"'
-echo '  description = "machines: wake / sleep / restart"'
-[ "$(uname)" = Darwin ] && echo "Then once, with your password: tailchat setup"
+cat <<'EOF'
+Installed. Add the key to ~/.config/herdr/config.toml, then reload (herdr server reload-config):
+
+  [[keys.command]]
+  key = "prefix+m"
+  type = "plugin_action"
+  command = "tailchat.machines"
+  description = "machines: wake / sleep / restart"
+EOF
+if [ "$(uname)" = Darwin ]; then
+  echo "Then once, with your password: tailchat setup"
+fi
