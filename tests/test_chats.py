@@ -93,7 +93,7 @@ class ChatList(unittest.TestCase):
         self.assertEqual(tc.herdr_argv(MAC, "agent", "list")[1:], ["--machine", "mac", "agent", "list"])
 
     def test_herdr_is_given_its_own_machine_name_not_the_ssh_target(self):
-        ms = tc.machines([{"id": "abc", "label": "mac", "target": "lucia-mac", "enabled": True},
+        ms = tc.machines([{"id": "abc", "label": "mac", "target": "me@laptop", "enabled": True},
                           {"id": "def", "target": "box", "enabled": True}], {})
         self.assertEqual([m["herdr"] for m in ms], ["mac", "def"])  # unlabelled: herdr knows it by id
 
