@@ -97,7 +97,10 @@ class ClickingShutDown(unittest.TestCase):
         try:
             self.assertIn("Wake up", p.send(b"\r"))
             p.send(b"\x1bOB" * 4, 0.4)  # down arrow in keypad mode
-            self.assertIn("y / n", p.send(b"\r"))
+            asked = p.send(b"\r")
+            self.assertIn("y / n", asked)
+            # (Lucia, 2026-12-14) wake works only from sleep: say so before powering off
+            self.assertIn("can't wake it", asked)
             self.assertIn("cancelled", p.send(b"n"))
         finally:
             self.assertTrue(p.close())

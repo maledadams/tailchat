@@ -521,7 +521,8 @@ def _ui(scr, curses):
         st["menu"] = None
         if action in CONFIRM:
             st["confirm"] = (i, action)
-            st["msg"] = f"{dict(MENU)[action]} {items[i]['label']}?  y / n"
+            off = "  (can't wake it from off, only from sleep)" if action == "shutdown" else ""
+            st["msg"] = f"{dict(MENU)[action]} {items[i]['label']}?  y / n{off}"  # y / n first: survives a narrow popup
         else:
             run_action(i, action)
 
