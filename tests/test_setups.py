@@ -224,3 +224,43 @@ class InstallWithoutHerdr(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LinuxSetup(unittest.TestCase):
+    def test_the_polkit_rule_allows_exactly_the_three_power_actions_for_one_user(self):
+        rule = tc.polkit_rule("lucia")
+        self.assertIn('subject.user == "lucia"', rule)
+        for a in ("suspend", "reboot", "power-off"):
+            self.assertIn(f'"org.freedesktop.login1.{a}"', rule)
+        self.assertNotIn("hibernate", rule)
+
+    def test_a_user_name_that_could_break_out_of_the_rule_is_refused(self):
+        for bad in ('x"); evil(); ("', "a b", "", "-x"):
+            with self.assertRaises(ValueError):
+                tc.polkit_rule(bad)
+
+    def test_setup_on_wsl_points_to_windows_instead_of_writing_linux_rules(self):
+        real = tc.system
+        tc.system = lambda: "wsl"
+        try:
+            self.assertIn("Windows", tc.setup_note("wsl"))
+        finally:
+            tc.system = real
+
+
+class NativeWindows(unittest.TestCase):
+    def test_windows_power_uses_its_own_tools_not_systemctl_or_sh(self):
+        self.assertEqual(tc.local_plan("shutdown", "windows"), [["shutdown.exe", "/s", "/t", "0"]])
+        self.assertEqual(tc.local_plan("restart", "windows"), [["shutdown.exe", "/r", "/t", "0"]])
+        self.assertEqual(tc.local_plan("sleep", "windows")[0][0], "rundll32.exe")
+        self.assertEqual(tc.local_plan("wake", "windows"), [])
+
+    def test_the_popup_without_curses_says_so_instead_of_a_traceback(self):
+        h = Home()
+        r = subprocess.run([sys.executable, "-c",
+                            "import sys; sys.modules['curses']=None; sys.argv=['t']; "
+                            f"exec(open({str(SRC)!r}).read().replace('__main__','x')); ui()"],
+                           env=h.env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("tailchat list", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)

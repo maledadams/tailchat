@@ -2,6 +2,7 @@
 import json
 import pathlib
 import tempfile
+import os
 import unittest
 import unittest.mock
 
@@ -108,6 +109,7 @@ class ChatList(unittest.TestCase):
         rows = tc.chat_rows("mac2", "Error: machine 'mac2': ssh: connect to host port 22: Connection timed out")
         self.assertEqual(rows, [("mac2", "-", "asleep / offline", "")])
 
+    @unittest.mock.patch.dict(os.environ, {"HERDR_BIN_PATH": "herdr"})  # CI has no herdr installed
     def test_this_machine_is_asked_without_naming_a_machine(self):
         self.assertEqual(tc.herdr_argv(HERE, "agent", "list")[1:], ["agent", "list"])
         self.assertEqual(tc.herdr_argv(MAC, "agent", "list")[1:], ["--machine", "mac", "agent", "list"])

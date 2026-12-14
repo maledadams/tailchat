@@ -15,7 +15,7 @@
   tailchat power <name> <act>     same as `tailchat <act> <name>`
   tailchat local <act>            act on this machine (what ssh runs on the target)
   tailchat wol <mac> [broadcast]  send a Wake-on-LAN packet from this machine
-  tailchat setup                  once per Mac: passwordless power commands + wake on network
+  tailchat setup                  once per Mac or Linux box: passwordless power commands + wake address
 
 <name> is a machine name from `tailchat list`, its ssh target, or `local`. <chat> is a herdr agent name or
 pane id (see `tailchat chats`; name one with `herdr agent rename <pane> <name>`).
@@ -56,6 +56,8 @@ def magic_packet(mac: str) -> bytes:
 def system() -> str:
     if sys.platform == "darwin":
         return "darwin"
+    if sys.platform == "win32":  # Windows itself, no WSL
+        return "windows"
     try:
         with open("/proc/version") as f:
             return "wsl" if "microsoft" in f.read().lower() else "linux"
@@ -83,6 +85,11 @@ def local_plan(action: str, os_name: str) -> list:
             "restart": [[WIN + "/shutdown.exe", "/r", "/t", "0"]],
             "shutdown": [[WIN + "/shutdown.exe", "/s", "/t", "0"]],
         }[action]
+    if os_name == "windows":
+        return {"wake": [], "rest": [],
+                "sleep": [["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"]],
+                "restart": [["shutdown.exe", "/r", "/t", "0"]],
+                "shutdown": [["shutdown.exe", "/s", "/t", "0"]]}[action]
     return {"wake": [], "rest": [], "sleep": [["systemctl", "suspend"]],
             "restart": [["systemctl", "reboot"]], "shutdown": [["systemctl", "poweroff"]]}[action]
 
@@ -240,9 +247,12 @@ def _run_local(action: str, os_name: str) -> tuple:
             return False, _sudo_hint(last)
         if last[0] == "systemctl" and _polkit_refuses(action):
             return False, f"{action} needs a password on this machine (polkit); see the README, Linux section"
-        subprocess.Popen(["sh", "-c", "sleep 1; exec " + " ".join(shlex.quote(a) for a in last)],
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         start_new_session=True)
+        quiet = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if os_name == "windows":  # no sh here; shutdown.exe has its own delay, rundll32 runs at once
+            subprocess.Popen(last, creationflags=0x00000008, **quiet)  # DETACHED_PROCESS
+        else:
+            subprocess.Popen(["sh", "-c", "sleep 1; exec " + " ".join(shlex.quote(a) for a in last)],
+                             start_new_session=True, **quiet)
         return True, f"{action}: done"
     r = subprocess.run(last, capture_output=True, text=True)
     return (r.returncode == 0), (f"{action}: done" if r.returncode == 0 else r.stderr.strip())
@@ -524,10 +534,58 @@ def chats() -> list:
         return [row for rows in pool.map(one, load()) for row in rows]
 
 
+def polkit_rule(user: str) -> str:
+    if not re.match(r"^[A-Za-z_][A-Za-z0-9_.-]{0,31}$", user or ""):
+        raise ValueError(f"unsafe user name: {user!r}")
+    acts = ",".join(f'"org.freedesktop.login1.{a}{m}"' for a in ("suspend", "reboot", "power-off")
+                    for m in ("", "-multiple-sessions"))
+    return ("// tailchat: power actions over ssh without a password prompt (written by `tailchat setup`)\n"
+            "polkit.addRule(function (action, subject) {\n"
+            f'  if (subject.user == "{user}" && [{acts}].indexOf(action.id) >= 0)\n'
+            "    return polkit.Result.YES;\n});\n")
+
+
+def setup_note(os_name: str) -> str:
+    if os_name == "wsl":
+        return ("nothing to set up in WSL: power goes through Windows. For waking this PC, turn on Wake-on-LAN "
+                "in Windows (Device Manager > network adapter > Power Management) and the BIOS.")
+    if os_name == "windows":
+        return "nothing to set up. To wake this PC turn on Wake-on-LAN in Device Manager > network adapter > Power Management."
+    return ""
+
+
+def _lan_mac() -> str:
+    import glob
+    for path in sorted(glob.glob("/sys/class/net/*/address")):
+        iface = path.split("/")[-2]
+        if iface != "lo" and not iface.startswith(("docker", "veth", "br-", "tailscale", "wg", "zt")):
+            try:
+                with open(path) as f:
+                    return f"{f.read().strip()} ({iface})"
+            except OSError:
+                pass
+    return "unknown"
+
+
 def setup():
-    if system() != "darwin":
-        print("nothing to set up here. On Linux, if Sleep or Restart say they need a password,\n"
-              "allow them for your user in polkit (see the README, Linux section).")
+    os_name = system()
+    if os_name in ("wsl", "windows"):
+        print(setup_note(os_name))
+        return
+    if os_name == "linux":
+        import getpass
+        import tempfile
+        with tempfile.NamedTemporaryFile("w", suffix=".rules", delete=False) as f:
+            f.write(polkit_rule(getpass.getuser()))
+        try:
+            step = ["sudo", "install", "-m", "0644", "-o", "root", "-g", "root", f.name,
+                    "/etc/polkit-1/rules.d/50-tailchat.rules"]
+            if subprocess.call(step):
+                sys.exit(f"setup stopped at: {' '.join(step)}")
+        finally:
+            os.unlink(f.name)
+        print("tailchat ready. Wake address of this machine:", _lan_mac(),
+              "\nTo wake it from off the network card needs Wake-on-LAN: sudo ethtool -s <iface> wol g (and the BIOS option).")
         return
     import getpass
     import tempfile
@@ -555,7 +613,10 @@ CONFIRM = {"restart", "shutdown"}
 
 def ui():
     os.environ.setdefault("ESCDELAY", "25")
-    import curses
+    try:
+        import curses
+    except ImportError:  # e.g. native Windows Python
+        sys.exit("the popup needs curses (not on this Python). Everything else works: `tailchat list`, `tailchat help`")
     curses.wrapper(_ui, curses)
 
 

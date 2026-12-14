@@ -167,17 +167,17 @@ Do this on **every** machine you want to reach or reach from:
    command = "tailchat.machines"
    description = "machines: wake / sleep / restart"
    ```
-3. **Macs only, once, with your password:**
+3. **Macs and Linux, once, with your password:**
    ```sh
    tailchat setup
    ```
-   It lets your user run exactly four commands without a password
+   On a Mac it lets your user run exactly four commands without a password
    (`pmset -a disablesleep 0|1`, `shutdown -r now`, `shutdown -h now`), turns
    on wake-on-network, and prints the Mac's wake address. Nothing else gets
    passwordless sudo.
 4. **To wake machines that are asleep**, give tailchat each one's MAC
    address and turn Wake-on-LAN on:
-   - **Find the MAC:** Mac: `tailchat setup` prints it (or System Settings >
+   - **Find the MAC:** Mac and Linux: `tailchat setup` prints it (or System Settings >
      Network > Details > Hardware). Windows: `ipconfig /all`, "Physical
      Address". Linux: `ip link`. Use the Ethernet MAC for a desktop; the
      Wi-Fi MAC only works on some laptops.
@@ -205,21 +205,16 @@ Already awake machines need no config at all: Sleep, Keep awake, Restart and
 Shut down work out of the box.
 
 **Linux:** Sleep, Restart and Shut down use `systemctl`. If tailchat says one
-"needs a password on this machine (polkit)", your distro only allows it from
-a local session. Allow it for your user with a polkit rule, for example
-`/etc/polkit-1/rules.d/50-tailchat.rules`:
+"needs a password on this machine (polkit)", run `tailchat setup` once with
+your password. It installs `/etc/polkit-1/rules.d/50-tailchat.rules`, which
+lets your user do exactly suspend, reboot and power-off, and prints the wake
+address. Remove it with `sudo rm /etc/polkit-1/rules.d/50-tailchat.rules`.
 
-```js
-polkit.addRule(function (action, subject) {
-  if (subject.user == "YOUR_USER" && [
-      "org.freedesktop.login1.suspend", "org.freedesktop.login1.reboot",
-      "org.freedesktop.login1.power-off",
-      "org.freedesktop.login1.suspend-multiple-sessions",
-      "org.freedesktop.login1.reboot-multiple-sessions",
-      "org.freedesktop.login1.power-off-multiple-sessions"].indexOf(action.id) >= 0)
-    return polkit.Result.YES;
-});
-```
+**Windows:** the best way is WSL (Windows PC as a target: power goes through
+Windows). Windows Python without WSL can *run* tailchat (`python tailchat.py list`,
+`add`, `wake`, `sleep`, `shutdown`, with the OpenSSH client Windows ships) but
+has no popup, and other machines can't power it over ssh yet. See
+[issue: native Windows as a target](https://github.com/maledadams/tailchat/issues).
 
 Keep awake is macOS only for now.
 
