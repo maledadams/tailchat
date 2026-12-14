@@ -339,31 +339,31 @@ def _config() -> dict:
 
 def add(args: list):
     """tailchat add <name> <ssh target> [--wol MAC] [--via MACHINE] [--broadcast IP]: no herdr needed."""
-    import argparse
-    p = argparse.ArgumentParser(prog="tailchat add", exit_on_error=False)
-    p.add_argument("name")
-    p.add_argument("target")
-    p.add_argument("--wol")
-    p.add_argument("--via")
-    p.add_argument("--broadcast")
-    try:
-        a = p.parse_args(args)
-        for what, v in (("name", a.name), ("ssh target", a.target), ("--via", a.via)):
+    opts = {"--wol": None, "--via": None, "--broadcast": None}
+    try:  # by hand: argparse exits 2 on a value like -oProxyCommand, and its exit code differs by Python version
+        if len(args) < 2 or any(a in opts for a in args[:2]) or len(args) % 2:
+            raise ValueError("usage: tailchat add <name> <ssh target> [--wol MAC] [--via NAME] [--broadcast IP]")
+        for flag, value in zip(args[2::2], args[3::2]):
+            if flag not in opts:
+                raise ValueError(f"unknown option {flag!r}")
+            opts[flag] = value
+        name, target = args[:2]
+        for what, v in (("name", name), ("ssh target", target), ("--via", opts["--via"])):
             if v is not None:
                 _check(v, what)
-        if a.name in ("this machine", "local"):
-            raise ValueError(f"{a.name!r} is reserved")
-        if a.wol:
-            magic_packet(a.wol)
-        if a.broadcast:
-            ipaddress.IPv4Address(a.broadcast)
-    except (ValueError, argparse.ArgumentError) as e:
+        if name in ("this machine", "local"):
+            raise ValueError(f"{name!r} is reserved")
+        if opts["--wol"]:
+            magic_packet(opts["--wol"])
+        if opts["--broadcast"]:
+            ipaddress.IPv4Address(opts["--broadcast"])
+    except ValueError as e:
         sys.exit(f"tailchat add: {e}")
     config = _config()
-    config[a.name] = {k: v for k, v in (("ssh", a.target), ("wol", a.wol), ("via", a.via),
-                                        ("broadcast", a.broadcast)) if v}
+    config[name] = {k: v for k, v in (("ssh", target), ("wol", opts["--wol"]), ("via", opts["--via"]),
+                                      ("broadcast", opts["--broadcast"])) if v}
     _save(config)
-    print(f"added {a.name} ({a.target}); try: tailchat list")
+    print(f"added {name} ({target}); try: tailchat list")
 
 
 def remove(name: str) -> tuple:
