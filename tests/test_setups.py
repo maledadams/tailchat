@@ -99,7 +99,7 @@ class PlainTerminalWithoutHerdr(unittest.TestCase):
         self.assertIn("tailchat local shutdown", h.ssh_log())
 
     def test_chats_on_a_machine_herdr_does_not_know_say_so_instead_of_crashing(self):
-        h = Home()
+        h = Home(herdr_machines=[])  # herdr installed, this machine not linked in it
         h.run("add", "lab", "lab.local")
         r = h.run("chats")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -264,3 +264,15 @@ class NativeWindows(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("tailchat list", r.stderr)
         self.assertNotIn("Traceback", r.stderr)
+
+
+class NoHerdrAtAll(unittest.TestCase):
+    def test_chats_say_herdr_is_missing_not_that_the_machine_is_unlinked(self):
+        m = {"label": "lab", "target": "lab.local", "herdr": None}
+        real = (tc.HERDR_DIRS, os.environ.pop("HERDR_BIN_PATH", None), os.environ.get("PATH"))
+        tc.HERDR_DIRS, os.environ["PATH"] = [], "/nonexistent"  # this box may really have herdr
+        try:
+            with self.assertRaisesRegex(FileNotFoundError, "herdr not found"):
+                tc.herdr_argv(m, "agent", "list")
+        finally:
+            tc.HERDR_DIRS, _, os.environ["PATH"] = real
