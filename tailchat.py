@@ -902,7 +902,8 @@ def watch():
     w = Watcher(BusyReader(), _hid_idle, hold,
                 lambda: subprocess.run([PMSET, "sleepnow"], capture_output=True),
                 can_sleep=lambda: os_name == "darwin" and not _sleep_disabled())
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    for sig in (signal.SIGTERM, signal.SIGHUP):  # ssh dropping or launchd stopping must still undo the lid setting
+        signal.signal(sig, lambda *_: sys.exit(0))
     try:
         while True:
             try:
