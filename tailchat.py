@@ -16,7 +16,11 @@
   tailchat local <act>            act on this machine (what ssh runs on the target)
   tailchat wol <mac> [broadcast]  send a Wake-on-LAN packet from this machine
   tailchat check <name>           why a machine will not wake (run while it is awake)
-  tailchat setup                  once per Mac or Linux box: passwordless power commands + wake address
+  tailchat setup [--minutes N|off]
+                                  once per Mac or Linux box: passwordless power, wake on network, the stay-awake
+                                  service, PATH; asks how long to stay up after the last activity (default 2 min)
+  tailchat stay-awake [N|off]     show or change that time; the running service picks it up within 10 s
+  tailchat watch                  the stay-awake service itself (setup starts it at login)
 
 <name> is a machine name from `tailchat list`, its ssh target, or `local`. <chat> is a herdr agent name or
 pane id (see `tailchat chats`; name one with `herdr agent rename <pane> <name>`).
@@ -194,7 +198,8 @@ def wake(m: dict, run, sleep=time.sleep, now=time.monotonic, timeout=90):
 def local_info() -> dict:
     """What `tailchat check` needs to know about this machine's wake readiness."""
     os_name = system()
-    info = {"os": os_name, "wake_on_network": None, "mac": None}
+    info = {"os": os_name, "wake_on_network": None, "mac": None, "watcher": watcher_running(os_name),
+            "stay_minutes": awake_minutes()}
     if os_name == "darwin":
         pm = subprocess.run([PMSET, "-g"], capture_output=True, text=True).stdout
         hit = re.search(r"\bwomp\s+(\d)", pm)
@@ -228,6 +233,8 @@ def wake_advice(info: dict, m: dict) -> list:
     elif mac and wol and mac.lower() != wol.lower():
         tips.append(f"its main network card is {mac} but tailchat sends to {wol}: "
                     f"tailchat add {m['label']} {m['target']} --wol {mac}  (ignore this if you wake it on another adapter)")
+    if info.get("watcher") is False:
+        tips.append(f"stay awake is not running on {m['label']}: run `tailchat setup` on it, it starts the service")
     if not tips:
         tips.append("settings look right. If it still will not wake, a MacBook on Wi-Fi ignores wake packets "
                     f"with the lid closed: use Keep awake (`tailchat rest {m['label']}`) before you leave"
@@ -629,6 +636,275 @@ def polkit_rule(user: str) -> str:
             "    return polkit.Result.YES;\n});\n")
 
 
+AWAKE_CONFIG = os.path.expanduser("~/.config/tailchat/stay-awake.json")
+AWAKE_DEFAULT, POLL, HOLD_FOR = 2, 10, 60
+_NO_TTY = ("?", "??", "-", "")
+# processes that are the terminal itself, not work running in it
+_QUIET = ("zsh", "bash", "sh", "fish", "dash", "ksh", "tcsh", "login", "sshd", "ps", "ioreg", "caffeinate",
+          "systemd-inhibit", "sleep", "tmux", "screen", "herdr", "top", "htop", "launchd", "su", "sudo", "ssh-agent")
+
+
+def cpu_seconds(text: str) -> float:
+    days, _, rest = text.rpartition("-")
+    secs = 0.0
+    for part in rest.split(":"):
+        secs = secs * 60 + float(part)
+    return secs + (int(days) * 86400 if days else 0)
+
+
+def parse_ps(text: str) -> list:
+    """`ps -axo pid=,ppid=,tty=,time=,comm=` as dicts."""
+    out = []
+    for line in text.splitlines():
+        f = line.split(None, 4)
+        if len(f) == 5:
+            try:
+                out.append({"pid": int(f[0]), "ppid": int(f[1]), "tty": f[2], "cpu": cpu_seconds(f[3]), "comm": f[4]})
+            except ValueError:
+                pass
+    return out
+
+
+def busy_pids(prev, procs: list, interval: float, me: int) -> set:
+    """Work running in a terminal or over ssh: used at least 10% of a core since `prev` (pid -> cpu seconds).
+    prev None = first look, only a baseline."""
+    if prev is None:
+        return set()
+    by_pid = {p["pid"]: p for p in procs}
+
+    def remote(p):
+        for _ in range(30):
+            p = by_pid.get(p["ppid"])
+            if p is None:
+                return False
+            if os.path.basename(p["comm"].split()[0] if p["comm"] else "").startswith("sshd"):
+                return True
+        return False
+
+    busy = set()
+    for p in procs:
+        name = os.path.basename(p["comm"].split()[0] if p["comm"] else "").lstrip("-")
+        if p["pid"] == me or name.startswith(_QUIET) or p["pid"] not in prev:
+            continue
+        if p["cpu"] - prev[p["pid"]] >= 0.1 * interval and (p["tty"] not in _NO_TTY or remote(p)):
+            busy.add(p["pid"])
+    return busy
+
+
+def agents_working(data) -> bool:
+    agents = ((data or {}).get("result") or {}).get("agents") or []
+    return any(a.get("agent_status") == "working" for a in agents)
+
+
+class Keeper:
+    """When to hold the machine awake and when to send it back to sleep. Pure: the clock is passed in."""
+
+    def __init__(self, now):
+        self.last_active, self.prev, self.ours = now, now, False
+
+    def step(self, now, busy, present, grace, can_sleep):
+        if now - self.prev > 3 * POLL:  # the clock jumped: the machine slept and just woke
+            self.last_active, self.ours = now, True
+        self.prev = now
+        if busy:
+            self.last_active = now
+        if present:
+            self.last_active, self.ours = now, False
+        hold = now - self.last_active < grace
+        sleep = can_sleep and self.ours and not hold
+        if sleep:
+            self.ours = False
+        return hold, sleep
+
+
+def awake_minutes():
+    """Minutes to stay up after the last activity; None = the feature is off."""
+    try:
+        with open(AWAKE_CONFIG) as f:
+            d = json.load(f)
+        if d.get("enabled") is False:
+            return None
+        m = d.get("minutes")
+        return m if isinstance(m, int) and not isinstance(m, bool) and 1 <= m <= 1440 else AWAKE_DEFAULT
+    except (OSError, ValueError, AttributeError):
+        return AWAKE_DEFAULT
+
+
+def set_awake(value: str):
+    if value == "off":
+        d = {"enabled": False}
+    elif value.isascii() and value.isdigit() and 1 <= int(value) <= 1440:
+        d = {"minutes": int(value)}
+    else:
+        raise ValueError("stay awake: give minutes from 1 to 1440, or off")
+    os.makedirs(os.path.dirname(AWAKE_CONFIG), exist_ok=True)
+    tmp = AWAKE_CONFIG + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(d, f)
+    os.replace(tmp, AWAKE_CONFIG)
+
+
+def launchd_plist(python: str, script: str, log: str) -> str:
+    from xml.sax.saxutils import escape
+    args = "".join(f"<string>{escape(a)}</string>" for a in (python, script, "watch"))
+    return ('<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+            f'<plist version="1.0"><dict><key>Label</key><string>com.tailchat.watch</string>'
+            f"<key>ProgramArguments</key><array>{args}</array><key>RunAtLoad</key><true/>"
+            f"<key>KeepAlive</key><true/><key>StandardErrorPath</key><string>{escape(log)}</string>"
+            "</dict></plist>\n")
+
+
+def systemd_unit(python: str, script: str) -> str:
+    if '"' in python + script or "\n" in python + script:
+        raise ValueError("unsafe path for a service file")
+    q = lambda a: '"' + a.replace("%", "%%") + '"'
+    return ("[Unit]\nDescription=tailchat: keep this machine up while work runs\n\n[Service]\n"
+            f"ExecStart={q(python)} {q(script)} watch\nRestart=always\n\n[Install]\nWantedBy=default.target\n")
+
+
+def with_path_line(rc: str) -> str:
+    if ".local/bin" in rc:
+        return rc
+    return rc + ("" if not rc or rc.endswith("\n") else "\n") + 'export PATH="$HOME/.local/bin:$PATH"\n'
+
+
+class Holder:
+    """Keeps a platform sleep blocker alive, in 60 s pieces: if the watcher dies the machine can sleep again."""
+
+    def __init__(self, os_name, popen=subprocess.Popen):
+        self.os_name, self.popen, self.children, self.until = os_name, popen, [], 0
+
+    def set(self, on, now):
+        self.children = [c for c in self.children if c.poll() is None]
+        if not on:
+            for c in self.children:
+                c.terminate()
+            self.until = 0
+            return
+        if now >= self.until - 15 or not self.children:
+            argv = ([CAFFEINATE, "-i", "-s", "-t", str(HOLD_FOR)] if self.os_name == "darwin" else
+                    ["systemd-inhibit", "--what=sleep:idle", "--who=tailchat", "--why=work is running", "sleep", str(HOLD_FOR)])
+            try:
+                self.children.append(self.popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                                stderr=subprocess.DEVNULL))
+                self.until = now + HOLD_FOR
+            except OSError:
+                pass
+
+
+class Watcher:
+    def __init__(self, read_busy, read_idle, hold, sleep_machine, clock=time.time, can_sleep=lambda: False,
+                 minutes=awake_minutes):
+        self.read_busy, self.read_idle, self.hold, self.sleep_machine = read_busy, read_idle, hold, sleep_machine
+        self.clock, self.can_sleep, self.minutes, self.keeper = clock, can_sleep, minutes, Keeper(0)
+
+    def tick(self):
+        now, minutes = self.clock(), self.minutes()
+        if minutes is None:
+            self.hold.set(False, now)
+            self.keeper.prev = now
+            return
+        idle = self.read_idle()
+        hold, sleep = self.keeper.step(now, self.read_busy(), idle is not None and idle < 2 * POLL,
+                                       minutes * 60, self.can_sleep())
+        self.hold.set(hold, now)
+        if sleep:
+            self.sleep_machine()
+
+
+LABEL = "com.tailchat.watch"
+
+
+class BusyReader:
+    """True while work runs in a terminal or over ssh, or an AI chat on this machine is working."""
+
+    def __init__(self, clock=time.time):
+        self.prev, self.at, self.clock = None, None, clock
+
+    def __call__(self):
+        now = self.clock()
+        r = subprocess.run(["ps", "-axo", "pid=,ppid=,tty=,time=,comm="], capture_output=True, text=True)
+        procs = parse_ps(r.stdout)
+        busy = busy_pids(self.prev, procs, now - self.at if self.at else POLL, os.getpid())
+        self.prev, self.at = {p["pid"]: p["cpu"] for p in procs}, now
+        return bool(busy) or _local_agents_working()
+
+
+def _local_agents_working() -> bool:
+    try:
+        r = subprocess.run(herdr_argv({"target": None, "herdr": None, "label": "this machine"}, "agent", "list"),
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
+        return agents_working(json.loads(r.stdout))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
+def _hid_idle():
+    """Seconds since the last key or mouse movement on a Mac; None where it cannot be read."""
+    if system() != "darwin":
+        return None
+    out = subprocess.run(["ioreg", "-c", "IOHIDSystem"], capture_output=True, text=True).stdout
+    hit = re.search(r'"HIDIdleTime"\s*=\s*(\d+)', out)
+    return int(hit.group(1)) / 1e9 if hit else None
+
+
+def watch():
+    """The stay-awake service: `tailchat setup` starts it at login. Poll, hold, send back to sleep."""
+    os_name = system()
+    if os_name not in ("darwin", "linux"):
+        sys.exit(f"stay awake is not supported on {os_name} yet")
+    w = Watcher(BusyReader(), _hid_idle, Holder(os_name),
+                lambda: subprocess.run([PMSET, "sleepnow"], capture_output=True),
+                can_sleep=lambda: os_name == "darwin" and not _sleep_disabled())
+    while True:
+        try:
+            w.tick()
+        except Exception as e:  # the service must outlive any odd moment; launchd/systemd log stderr
+            print(f"tailchat watch: {e}", file=sys.stderr, flush=True)
+        time.sleep(POLL)
+
+
+def watcher_running(os_name: str):
+    try:
+        if os_name == "darwin":
+            return _shell(["launchctl", "print", f"gui/{os.getuid()}/{LABEL}"]) == 0
+        if os_name == "linux":
+            return _shell(["systemctl", "--user", "is-active", "--quiet", "tailchat-watch.service"]) == 0
+    except OSError:
+        return False
+    return None
+
+
+def install_watcher(os_name: str) -> str:
+    """Write and start the stay-awake service for this user. Returns "" or what went wrong."""
+    python, script = sys.executable, os.path.realpath(__file__)
+    home = os.path.expanduser("~")
+    try:
+        if os_name == "darwin":
+            plist = os.path.join(home, "Library/LaunchAgents", LABEL + ".plist")
+            os.makedirs(os.path.dirname(plist), exist_ok=True)
+            os.makedirs(os.path.join(home, "Library/Logs"), exist_ok=True)
+            with open(plist, "w") as f:
+                f.write(launchd_plist(python, script, os.path.join(home, "Library/Logs/tailchat-watch.log")))
+            dom = f"gui/{os.getuid()}"
+            _shell(["launchctl", "bootout", f"{dom}/{LABEL}"])  # not loaded yet is fine
+            if _shell(["launchctl", "bootstrap", dom, plist]):
+                return "launchctl could not start it (open Terminal on this Mac's own screen once, then run `tailchat setup` again)"
+        elif os_name == "linux":
+            unit = os.path.join(home, ".config/systemd/user/tailchat-watch.service")
+            os.makedirs(os.path.dirname(unit), exist_ok=True)
+            with open(unit, "w") as f:
+                f.write(systemd_unit(python, script))
+            _shell(["systemctl", "--user", "daemon-reload"])
+            if _shell(["systemctl", "--user", "enable", "--now", "tailchat-watch.service"]):
+                return "systemd --user is not available here; run `tailchat watch` yourself in the background"
+            _shell(["loginctl", "enable-linger", os.environ.get("USER", "")])  # keep running when logged out
+    except (OSError, ValueError) as e:
+        return str(e)
+    return "" if watcher_running(os_name) else "the service did not stay running; see ~/Library/Logs/tailchat-watch.log or `journalctl --user -u tailchat-watch`"
+
+
 def pick_mac(ifconfig_out: str, networksetup_out: str):
     """en0's address. macOS hands privacy-limited apps (Terminal without Location access) the placeholder
     02:00:00:00:00:00; then fall back to the hardware address networksetup reports."""
@@ -648,17 +924,25 @@ def setup_report(info: dict) -> list:
     if mac and os_name == "darwin" and int(mac[:2], 16) & 2:  # locally administered: Private Wi-Fi Address
         addr.append("this is a Private Wi-Fi Address, and macOS can change it, which breaks wake. For a steady "
                     "one: System Settings > Wi-Fi > your network > Details > Private Wi-Fi Address: Fixed or Off")
+    stay = []
+    if "watcher" in info:
+        m = info.get("stay_minutes")
+        stay = ["stay awake: " + ("running, so this machine stays up while work runs and "
+                                  + (f"{m} min after the last activity" if m else "is not held (turned off)")
+                                  if info["watcher"] else
+                "NOT running: run `tailchat setup` again, it starts the service")]
     if os_name == "darwin":
-        return (["power commands without a password: ready",
+        return (["power commands without a password: ready", *stay,
                  "wake on network: on" if won else "wake on network is still OFF: run `sudo pmset -a womp 1` and check the output"]
                 + addr + ["MacBooks on Wi-Fi often ignore wake packets with the lid closed. Before you leave, "
                           "use Keep awake: tailchat rest <name>"])
     if os_name == "linux":
         state = {True: "wake on LAN: on", False: "wake on LAN: OFF"}.get(won, "wake on LAN: unknown")
-        return (["power commands without a password: ready (polkit rule installed)", state,
+        return (["power commands without a password: ready (polkit rule installed)", *stay, state,
                  "  to turn it on: sudo ethtool -s <iface> wol g  (resets on reboot unless your network manager keeps it)",
                  "  and enable Wake on LAN in the BIOS"] + addr)
-    return ["nothing to install here: power goes through Windows. To wake this PC:",
+    return ["nothing to install here: power goes through Windows. Stay awake is not supported on Windows yet.",
+            "To wake this PC:",
             "  1. Device Manager > your network adapter > Power Management: allow it to wake the computer,",
             "     and Advanced > Wake on Magic Packet: Enabled",
             "  2. enable Wake on LAN in the BIOS",
@@ -678,7 +962,48 @@ def _lan_mac() -> str:
     return "unknown"
 
 
-def setup():
+def choose_minutes(arg, tty, ask):
+    """The stay-awake question `tailchat setup` asks. A script passes --minutes; no terminal keeps what is set."""
+    cur = awake_minutes()
+    default = "off" if cur is None else str(cur)
+    if arg is not None:
+        return set_awake(arg)
+    if not tty:
+        return set_awake(default)
+    for _ in range(3):
+        try:
+            return set_awake(ask(f"Minutes to stay awake after the last activity, or off [{default}]: ").strip() or default)
+        except ValueError as e:
+            print(e)
+    set_awake(default)
+
+
+def ensure_path() -> str:
+    """Make `tailchat` findable in new terminals. Returns what it did, or "" when nothing was needed."""
+    home = os.path.expanduser("~")
+    if os.path.join(home, ".local/bin") in os.environ.get("PATH", "").split(os.pathsep):
+        return ""
+    rc = os.path.join(home, ".zshrc" if os.environ.get("SHELL", "").endswith("zsh") else
+                      (".bash_profile" if sys.platform == "darwin" else ".bashrc"))
+    try:
+        old = open(rc).read() if os.path.exists(rc) else ""
+        new = with_path_line(old)
+        if new != old:
+            with open(rc, "w") as f:
+                f.write(new)
+            return f"added ~/.local/bin to your PATH in {rc}: open a new terminal so `tailchat` is found"
+    except OSError as e:
+        return f"could not edit {rc} ({e}); add ~/.local/bin to your PATH yourself"
+    return ""
+
+
+def setup(args=()):
+    args = list(args)
+    minutes = None
+    if args[:1] == ["--minutes"] and len(args) == 2:
+        minutes = args[1]
+    elif args:
+        sys.exit("usage: tailchat setup [--minutes N|off]")
     os_name = system()
     if os_name in ("wsl", "windows"):
         print("\n".join(setup_report({"os": os_name})))
@@ -702,8 +1027,15 @@ def setup():
                 sys.exit(f"setup stopped at: {' '.join(step)}")
     finally:
         os.unlink(f.name)
+    choose_minutes(minutes, sys.stdin.isatty(), input)
+    problem = install_watcher(os_name)
+    note = ensure_path()
     print("tailchat setup done on this machine:")
     print("\n".join(setup_report(local_info())))
+    if problem:
+        print("stay awake could not start:", problem)
+    if note:
+        print(note)
 
 
 # ---------- popup ----------
@@ -912,7 +1244,18 @@ def main(argv):
         except ValueError as e:
             ok, msg = False, str(e)
     elif cmd == "setup":
-        return setup()
+        return setup(rest)
+    elif cmd == "watch":
+        return watch()
+    elif cmd == "stay-awake" and len(rest) <= 1:
+        if rest:
+            try:
+                set_awake(rest[0])
+            except ValueError as e:
+                sys.exit(str(e))
+        m = awake_minutes()
+        print("stay awake: off" if m is None else f"stay awake: while work runs, and {m} min after the last activity")
+        return
     else:
         sys.exit(__doc__)
     print(msg)
