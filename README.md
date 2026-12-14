@@ -1,29 +1,31 @@
 # tailchat
 
-**Connect every computer you own over Tailscale, and the AI chats running on
-them.** See every Claude Code (or Codex, or any herdr agent) chat on every
-machine, send one a message from another machine and get its answer back, and
-wake, sleep or restart the machine it runs on.
+**A hub for every computer you own and the AI chats running on them.** One
+command shows every Claude Code (or Codex, or any herdr agent) chat on every
+machine. Send any of them a message and get the answer back. Wake the machine
+first if it's asleep.
 
-Each machine keeps its own login. Run your work Claude account on the laptop
-and your personal one on the desktop, and the chats still talk to each other.
+**One account or several, it doesn't matter.** Use the same Claude login
+everywhere, or your work account on the laptop and your personal one on the
+desktop, or several accounts on one machine. The chats still talk to each
+other.
 
 tailchat is a mod for [herdr](https://herdr.dev), the terminal workspace
-manager built for AI coding agents. It does three things:
+manager built for AI coding agents. It's three things:
 
-1. **Connects your machines** over your tailnet (Tailscale) with plain SSH
+1. **Hub:** links your machines over your tailnet (Tailscale) with plain SSH
    keys. No server, no account, no open ports.
-2. **Connects the chats:** `tailchat chats` lists every chat on every
+2. **Message sender:** `tailchat chats` lists every chat on every
    machine; `tailchat tell mac api "run the tests"` sends one a message
    and prints its answer. Your agents can use it too, so a chat on one
    machine can ask a chat on another.
-3. **Controls power:** right-click a machine to wake it, keep it running
+3. **PC wake-up:** right-click a machine to wake it, keep it running
    with the lid closed, sleep, restart or shut it down.
 
 ```
 $ tailchat chats
 local        w1:p1     working   Refactor auth
-mac          api   idle      Migrate to Postgres
+mac          api       idle      Migrate to Postgres
 mac          w8:p4     idle      Calendar sync
 studio       -         asleep / offline
 
@@ -47,9 +49,10 @@ The power popup (`prefix+m`):
  right-click or Enter: actions · q: close
 ```
 
-- **Different accounts, one network:** every chat runs on its own machine
-  under that machine's login; tailchat only carries the message and reads
-  the answer back from that chat's own transcript.
+- **Any mix of accounts:** every chat runs under whatever Claude login it
+  already has, one shared account or many. tailchat carries the message and
+  reads the answer from that chat's own transcript, in any `~/.claude*`
+  config folder.
 - **One key:** `prefix+m` in herdr opens the popup. Right-click (two-finger
   tap on a trackpad) a machine, or select it and press Enter.
 - **Any machine to any machine:** macOS, Linux and Windows (through WSL).
