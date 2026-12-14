@@ -24,7 +24,9 @@ else
 fi
 case ":$PATH:" in
   *":$HOME/.local/bin:"*) ;;
-  *) echo "Also add ~/.local/bin to your PATH (in ~/.zshrc or ~/.bashrc) so the tailchat command is found." ;;
+  *) rc=.bashrc; case "${SHELL:-}" in */zsh) rc=.zshrc ;; esac
+     echo "~/.local/bin is not on your PATH, so your shell cannot find tailchat. Run this once, then open a new terminal:"
+     echo "  echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/$rc" ;;
 esac
 if [ "$(uname)" = Darwin ]; then
   echo "Then once, with your password: tailchat setup"
