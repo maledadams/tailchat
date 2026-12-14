@@ -309,3 +309,11 @@ class WakeHoldsUp(unittest.TestCase):
         tips = tc.wake_advice(info, self.MACHINE)
         self.assertEqual(len(tips), 1)
         self.assertIn("Keep awake", tips[0])
+
+
+class CheckThisMachine(unittest.TestCase):
+    def test_checking_this_machine_never_tells_you_to_add_it_to_itself(self):
+        this = {"label": "this machine", "target": None, "wol": None, "via": None}
+        tips = tc.wake_advice({"os": "darwin", "wake_on_network": True, "mac": "aa:bb:cc:dd:ee:ff"}, this)
+        self.assertFalse(any("add this" in t or "None" in t for t in tips), tips)
+        self.assertIn("aa:bb:cc:dd:ee:ff", " ".join(tips))  # it still reports the address to give other machines

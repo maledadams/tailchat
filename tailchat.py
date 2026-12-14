@@ -213,7 +213,10 @@ def wake_advice(info: dict, m: dict) -> list:
     if info.get("wake_on_network") is False:
         tips.append(f"wake on network is OFF on {m['label']}: run `tailchat setup` on it once (it asks for its password)")
     mac, wol = info.get("mac"), m.get("wol")
-    if mac and not wol:
+    if mac and m.get("target") is None:  # this machine: give the address to put on the others
+        tips.append(f"this machine's wake address is {mac}: on another machine run "
+                    f"tailchat add <name> <ssh target> --wol {mac}")
+    elif mac and not wol:
         tips.append(f"{m['label']} has no wake address yet: tailchat add {m['label']} {m['target']} --wol {mac}")
     elif mac and wol and mac.lower() != wol.lower():
         tips.append(f"its main network card is {mac} but tailchat sends to {wol}: "
