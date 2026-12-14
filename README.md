@@ -224,8 +224,10 @@ question once (Enter keeps 2; scripts pass `--minutes 10`).
 
 Limits: "running" means a terminal process that used at least 10% of a core since the
 last look, so a job that waits on the network and uses no CPU is not seen
-(AI chats are, through herdr). A MacBook with the lid closed on battery sleeps
-whatever any program asks. Linux holds the machine awake but does not force
+(AI chats are, through herdr). On a Mac, while it holds, the service also lets
+a closed lid keep running (`pmset disablesleep 1`, which `tailchat setup` allows
+without a password) and puts it back as soon as the hold ends; if you turned
+Keep awake on yourself it leaves that alone. Linux holds the machine awake but does not force
 sleep (its own idle timer does). Not on Windows yet.
 
 ### Chats (needs herdr)

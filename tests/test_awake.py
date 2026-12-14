@@ -226,7 +226,7 @@ class WatcherLoop(unittest.TestCase):
             def terminate(self):
                 self.dead = True
 
-        h = tc.Holder("darwin", popen=P)
+        h = tc.Holder("darwin", popen=P, pmset=lambda v: 1, sleep_disabled=lambda: False, marker="/nonexistent/x")
         h.set(True, 100)
         h.set(True, 110)       # still 50 s left: nothing new
         h.set(True, 150)       # under 15 s from the end of the 60 s hold: renew
@@ -305,3 +305,58 @@ class SetupDoesItAll(unittest.TestCase):
         tips = tc.wake_advice({"os": "darwin", "wake_on_network": True, "mac": "9c:58:84:09:68:4b",
                                "watcher": False}, {"label": "mac2", "wol": "9c:58:84:09:68:4b", "target": "x"})
         self.assertTrue(any("tailchat setup" in t and "stay" in t for t in tips))
+
+
+class ClosedLid(unittest.TestCase):
+    """A closed MacBook sleeps whatever caffeinate says, unless `pmset disablesleep` is 1. The service sets it
+    while work runs and puts it back, so work keeps running with the lid shut."""
+
+    def make(self, disabled_by_someone=False):
+        self.calls = []
+        self.marker = os.path.join(tempfile.mkdtemp(), "lid-hold")
+
+        class P:
+            def __init__(s, *a, **k): pass
+            def poll(s): return None
+            def terminate(s): pass
+
+        return tc.Holder("darwin", popen=P, pmset=lambda v: self.calls.append(v) or 0,
+                         sleep_disabled=lambda: disabled_by_someone, marker=self.marker)
+
+    def test_it_lets_the_closed_lid_keep_running_while_work_runs_and_restores_it_after(self):
+        h = self.make()
+        h.set(True, 100); h.set(True, 110)
+        self.assertEqual(self.calls, ["1"])  # once, not every poll
+        self.assertTrue(os.path.exists(self.marker))
+        h.set(False, 120)
+        self.assertEqual(self.calls, ["1", "0"])
+        self.assertFalse(os.path.exists(self.marker))
+
+    def test_a_keep_awake_the_person_turned_on_is_left_alone(self):
+        h = self.make(disabled_by_someone=True)
+        h.set(True, 100); h.set(False, 110)
+        self.assertEqual(self.calls, [])
+
+    def test_a_crash_that_left_the_lid_setting_on_is_undone_when_the_service_restarts(self):
+        h = self.make()
+        h.set(True, 100)  # service dies here: marker stays on disk
+        again = tc.Holder("darwin", popen=h.popen, pmset=lambda v: self.calls.append(v) or 0,
+                          sleep_disabled=lambda: True, marker=self.marker)
+        again.recover()
+        self.assertEqual(self.calls, ["1", "0"])
+        self.assertFalse(os.path.exists(self.marker))
+
+    def test_without_setup_it_does_not_retry_the_failing_command_every_poll(self):
+        h = self.make()
+        h.pmset = lambda v: self.calls.append(v) or 1  # sudo needs a password: setup was never run
+        h.set(True, 100); h.set(True, 110); h.set(True, 120)
+        self.assertEqual(self.calls, ["1"])
+        h.set(False, 130); h.set(True, 140)  # a new task is worth one new try
+        self.assertEqual(self.calls, ["1", "1"])
+
+    def test_linux_never_touches_pmset(self):
+        calls = []
+        h = tc.Holder("linux", popen=lambda *a, **k: type("P", (), {"poll": lambda s: None, "terminate": lambda s: None})(),
+                      pmset=lambda v: calls.append(v) or 0)
+        h.set(True, 100); h.set(False, 110)
+        self.assertEqual(calls, [])

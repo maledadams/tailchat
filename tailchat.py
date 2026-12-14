@@ -769,13 +769,55 @@ def with_path_line(rc: str) -> str:
     return rc + ("" if not rc or rc.endswith("\n") else "\n") + 'export PATH="$HOME/.local/bin:$PATH"\n'
 
 
-class Holder:
-    """Keeps a platform sleep blocker alive, in 60 s pieces: if the watcher dies the machine can sleep again."""
+LID_MARKER = os.path.expanduser("~/.config/tailchat/lid-hold")
 
-    def __init__(self, os_name, popen=subprocess.Popen):
-        self.os_name, self.popen, self.children, self.until = os_name, popen, [], 0
+
+def _pmset_disablesleep(value: str) -> int:
+    return subprocess.run(["sudo", "-n", PMSET, "-a", "disablesleep", value], capture_output=True).returncode
+
+
+class Holder:
+    """Keeps the machine up. Idle sleep: a blocker in 60 s pieces, so a dead watcher lets go. Closed lid on a Mac:
+    `pmset disablesleep 1` while holding, undone after (and at restart if a crash left it on)."""
+
+    def __init__(self, os_name, popen=subprocess.Popen, pmset=_pmset_disablesleep, sleep_disabled=None, marker=LID_MARKER):
+        self.os_name, self.popen, self.pmset, self.marker = os_name, popen, pmset, marker
+        self.sleep_disabled = sleep_disabled or _sleep_disabled
+        self.children, self.until, self.lid_held, self.lid_failed = [], 0, False, False
+
+    def _lid(self, on):
+        if self.os_name != "darwin":
+            return
+        if on and not self.lid_held and not self.lid_failed:
+            if self.sleep_disabled():  # the person's own Keep awake: not ours to undo
+                self.lid_failed = True
+            elif self.pmset("1") == 0:
+                self.lid_held = True
+                os.makedirs(os.path.dirname(self.marker), exist_ok=True)
+                open(self.marker, "w").close()
+            else:
+                self.lid_failed = True  # `tailchat setup` was never run here: say nothing, try again next task
+        elif not on:
+            self.lid_failed = False
+            if self.lid_held:
+                self.pmset("0")
+                self.lid_held = False
+                try:
+                    os.unlink(self.marker)
+                except OSError:
+                    pass
+
+    def recover(self):
+        """At service start: a crash may have left the closed-lid setting on, which would drain the battery."""
+        if self.os_name == "darwin" and os.path.exists(self.marker):
+            self.pmset("0")
+            try:
+                os.unlink(self.marker)
+            except OSError:
+                pass
 
     def set(self, on, now):
+        self._lid(on)
         self.children = [c for c in self.children if c.poll() is None]
         if not on:
             for c in self.children:
@@ -854,15 +896,22 @@ def watch():
     os_name = system()
     if os_name not in ("darwin", "linux"):
         sys.exit(f"stay awake is not supported on {os_name} yet")
-    w = Watcher(BusyReader(), _hid_idle, Holder(os_name),
+    import signal
+    hold = Holder(os_name)
+    hold.recover()
+    w = Watcher(BusyReader(), _hid_idle, hold,
                 lambda: subprocess.run([PMSET, "sleepnow"], capture_output=True),
                 can_sleep=lambda: os_name == "darwin" and not _sleep_disabled())
-    while True:
-        try:
-            w.tick()
-        except Exception as e:  # the service must outlive any odd moment; launchd/systemd log stderr
-            print(f"tailchat watch: {e}", file=sys.stderr, flush=True)
-        time.sleep(POLL)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    try:
+        while True:
+            try:
+                w.tick()
+            except Exception as e:  # the service must outlive any odd moment; launchd/systemd log stderr
+                print(f"tailchat watch: {e}", file=sys.stderr, flush=True)
+            time.sleep(POLL)
+    finally:
+        hold.set(False, time.time())  # never leave a closed lid that cannot sleep behind
 
 
 def watcher_running(os_name: str):
