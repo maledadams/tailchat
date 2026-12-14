@@ -57,6 +57,13 @@ class AnswerFromTranscript(unittest.TestCase):
                  line("assistant", [text("done")])]
         self.assertEqual(tc.last_reply(lines), "done")
 
+    def test_a_background_task_notice_is_not_a_new_prompt(self):
+        # found live: `tailchat last mac w8:p4` showed the screen; the notice after the answer wiped it
+        lines = [line("user", "ping?"), line("assistant", [text("pong")]),
+                 line("user", "<task-notification>\n<task-id>a05e</task-id>\n</task-notification>"),
+                 line("user", "<local-command-stdout>ok</local-command-stdout>")]
+        self.assertEqual(tc.last_reply(lines), "pong")
+
     def test_is_empty_while_the_chat_has_not_answered(self):
         self.assertEqual(tc.last_reply([line("assistant", [text("old")]), line("user", "new?")]), "")
 

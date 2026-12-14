@@ -310,6 +310,7 @@ def find(name: str) -> dict:
 
 TELL_TIMEOUT = 600  # seconds a message may run before `tell` hands back and points to `last`
 _SID = re.compile(r"^[A-Za-z0-9-]+$")
+_INJECTED = re.compile(r"^\s*<(task-notification|local-command-|system-reminder|bash-)")  # harness text, not typed
 _OFFLINE = ("ssh:", "Connection timed out", "Connection refused", "No route to host",
             "Could not resolve hostname", "Operation timed out", "Network is unreachable")
 
@@ -357,7 +358,7 @@ def last_reply(lines) -> str:
         content = (d.get("message") or {}).get("content")
         blocks = [{"type": "text", "text": content}] if isinstance(content, str) else (content or [])
         said = [b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"]
-        if d.get("type") == "user" and said:  # a tool result is also "user", but carries no text block
+        if d.get("type") == "user" and said and not _INJECTED.match(said[0]):  # tool results carry no text block
             texts = []
         elif d.get("type") == "assistant":
             texts += [t for t in said if t.strip()]
