@@ -406,3 +406,8 @@ class MachinesLearnEachOther(unittest.TestCase):
         tc.sync(self.ms(), self.fetch)
         self.assertEqual(tc._config()["mac"], {"wol": "aa:bb:cc:00:00:01", "via": "relay"})
         self.assertEqual(tc._config()["pc"], {"wol": "aa:bb:cc:00:00:02"})
+
+    def test_the_sync_command_runs_to_the_end_and_says_what_it_did(self):
+        r = Home(herdr_machines=[]).run("sync")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("already has the right wake address", r.stdout)

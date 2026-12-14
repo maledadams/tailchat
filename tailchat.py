@@ -1322,6 +1322,7 @@ def main(argv):
         found = sync(load())
         print("\n".join(f"{n}: wake address is now {a}" for n, a in found.items()) or
               "every machine that is awake already has the right wake address")
+        return
     elif cmd == "check" and len(rest) == 1:
         ok, msg = check(find(rest[0]))
     elif cmd == "local" and rest == ["check"]:
