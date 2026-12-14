@@ -205,6 +205,13 @@ def local_info() -> dict:
     elif os_name == "linux":
         hit = re.match(r"[0-9a-f:]{17}", _lan_mac())
         info["mac"] = hit.group(0) if hit else None
+        iface = re.search(r"\((.+)\)", _lan_mac())
+        try:  # `Wake-on: g` means magic packets switch it on; needs no root to read on most drivers
+            et = subprocess.run(["ethtool", iface.group(1)], capture_output=True, text=True).stdout if iface else ""
+        except OSError:
+            et = ""
+        wo = re.search(r"Wake-on:\s*(\w+)", et)
+        info["wake_on_network"] = ("g" in wo.group(1)) if wo else None
     return info
 
 
@@ -622,13 +629,25 @@ def polkit_rule(user: str) -> str:
             "    return polkit.Result.YES;\n});\n")
 
 
-def setup_note(os_name: str) -> str:
-    if os_name == "wsl":
-        return ("nothing to set up in WSL: power goes through Windows. For waking this PC, turn on Wake-on-LAN "
-                "in Windows (Device Manager > network adapter > Power Management) and the BIOS.")
-    if os_name == "windows":
-        return "nothing to set up. To wake this PC turn on Wake-on-LAN in Device Manager > network adapter > Power Management."
-    return ""
+def setup_report(info: dict) -> list:
+    """What `tailchat setup` tells you when it is done, for the OS it ran on."""
+    os_name, mac, won = info.get("os"), info.get("mac"), info.get("wake_on_network")
+    addr = [f"wake address of this machine: {mac}", f"  on your other machines run: tailchat add <name> <ssh target> --wol {mac}"] if mac else []
+    if os_name == "darwin":
+        return (["power commands without a password: ready",
+                 "wake on network: on" if won else "wake on network is still OFF: run `sudo pmset -a womp 1` and check the output"]
+                + addr + ["MacBooks on Wi-Fi often ignore wake packets with the lid closed. Before you leave, "
+                          "use Keep awake: tailchat rest <name>"])
+    if os_name == "linux":
+        state = {True: "wake on LAN: on", False: "wake on LAN: OFF"}.get(won, "wake on LAN: unknown")
+        return (["power commands without a password: ready (polkit rule installed)", state,
+                 "  to turn it on: sudo ethtool -s <iface> wol g  (resets on reboot unless your network manager keeps it)",
+                 "  and enable Wake on LAN in the BIOS"] + addr)
+    return ["nothing to install here: power goes through Windows. To wake this PC:",
+            "  1. Device Manager > your network adapter > Power Management: allow it to wake the computer,",
+            "     and Advanced > Wake on Magic Packet: Enabled",
+            "  2. enable Wake on LAN in the BIOS",
+            "  3. ipconfig /all, 'Physical Address' is the wake address: tailchat add <name> <ssh target> --wol <it>"]
 
 
 def _lan_mac() -> str:
@@ -647,38 +666,29 @@ def _lan_mac() -> str:
 def setup():
     os_name = system()
     if os_name in ("wsl", "windows"):
-        print(setup_note(os_name))
-        return
-    if os_name == "linux":
-        import getpass
-        import tempfile
-        with tempfile.NamedTemporaryFile("w", suffix=".rules", delete=False) as f:
-            f.write(polkit_rule(getpass.getuser()))
-        try:
-            step = ["sudo", "install", "-m", "0644", "-o", "root", "-g", "root", f.name,
-                    "/etc/polkit-1/rules.d/50-tailchat.rules"]
-            if subprocess.call(step):
-                sys.exit(f"setup stopped at: {' '.join(step)}")
-        finally:
-            os.unlink(f.name)
-        print("tailchat ready. Wake address of this machine:", _lan_mac(),
-              "\nTo wake it from off the network card needs Wake-on-LAN: sudo ethtool -s <iface> wol g (and the BIOS option).")
+        print("\n".join(setup_report({"os": os_name})))
         return
     import getpass
     import tempfile
-    with tempfile.NamedTemporaryFile("w", suffix=".sudoers", delete=False) as f:
-        f.write(sudoers(getpass.getuser()))
+    if os_name == "linux":
+        suffix, text = ".rules", polkit_rule(getpass.getuser())
+        steps = lambda f: [["sudo", "install", "-m", "0644", "-o", "root", "-g", "root", f,
+                            "/etc/polkit-1/rules.d/50-tailchat.rules"]]
+    else:
+        suffix, text = ".sudoers", sudoers(getpass.getuser())
+        steps = lambda f: [["sudo", "visudo", "-cf", f],
+                           ["sudo", "install", "-m", "0440", "-o", "root", "-g", "wheel", f, "/etc/sudoers.d/tailchat"],
+                           ["sudo", PMSET, "-a", "womp", "1"]]
+    with tempfile.NamedTemporaryFile("w", suffix=suffix, delete=False) as f:
+        f.write(text)
     try:
-        for step in (["sudo", "visudo", "-cf", f.name],
-                     ["sudo", "install", "-m", "0440", "-o", "root", "-g", "wheel", f.name, "/etc/sudoers.d/tailchat"],
-                     ["sudo", PMSET, "-a", "womp", "1"]):
+        for step in steps(f.name):
             if subprocess.call(step):
                 sys.exit(f"setup stopped at: {' '.join(step)}")
     finally:
         os.unlink(f.name)
-    mac = subprocess.run(["ifconfig", "en0"], capture_output=True, text=True).stdout
-    hw = re.search(r"ether ([0-9a-f:]{17})", mac)
-    print("tailchat ready. Wake address of this Mac:", hw.group(1) if hw else "unknown (en0 missing)")
+    print("tailchat setup done on this machine:")
+    print("\n".join(setup_report(local_info())))
 
 
 # ---------- popup ----------

@@ -70,7 +70,10 @@ Yes: 214 passed, 0 failed.
 
 On a Mac or a Linux box, also run `tailchat setup` once on it (it asks for that
 machine's password). Without it, Sleep, Restart and Shut down on that machine
-ask for a password, and a Mac won't wake on the network.
+ask for a password, and a Mac won't wake on the network. It detects your
+operating system, sets up what it can, and ends with a report of what is on, what
+is still off, the machine's wake address, and the manual steps it can't do
+(on Windows and in the BIOS).
 
 ## Or let your AI agent set it up
 

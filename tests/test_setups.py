@@ -239,13 +239,20 @@ class LinuxSetup(unittest.TestCase):
             with self.assertRaises(ValueError):
                 tc.polkit_rule(bad)
 
-    def test_setup_on_wsl_points_to_windows_instead_of_writing_linux_rules(self):
-        real = tc.system
-        tc.system = lambda: "wsl"
+    def test_setup_on_wsl_prints_the_windows_steps_and_runs_no_sudo(self):
+        import contextlib
+        import io
+        calls = []
+        real = (tc.system, tc.subprocess.call)
+        tc.system, tc.subprocess.call = (lambda: "wsl"), (lambda *a, **k: calls.append(a) or 0)
+        out = io.StringIO()
         try:
-            self.assertIn("Windows", tc.setup_note("wsl"))
+            with contextlib.redirect_stdout(out):
+                tc.setup()
         finally:
-            tc.system = real
+            tc.system, tc.subprocess.call = real
+        self.assertEqual(calls, [])
+        self.assertIn("Device Manager", out.getvalue())
 
 
 class NativeWindows(unittest.TestCase):
@@ -317,3 +324,26 @@ class CheckThisMachine(unittest.TestCase):
         tips = tc.wake_advice({"os": "darwin", "wake_on_network": True, "mac": "aa:bb:cc:dd:ee:ff"}, this)
         self.assertFalse(any("add this" in t or "None" in t for t in tips), tips)
         self.assertIn("aa:bb:cc:dd:ee:ff", " ".join(tips))  # it still reports the address to give other machines
+
+
+class SetupTellsYouEverything(unittest.TestCase):
+    def test_a_mac_report_confirms_each_step_and_gives_the_wake_address_and_the_wifi_warning(self):
+        text = "\n".join(tc.setup_report({"os": "darwin", "wake_on_network": True, "mac": "aa:bb:cc:dd:ee:ff"}))
+        self.assertIn("wake on network: on", text)
+        self.assertIn("--wol aa:bb:cc:dd:ee:ff", text)
+        self.assertIn("Keep awake", text)
+
+    def test_a_mac_whose_wake_on_network_stayed_off_is_reported_as_a_failure_not_ready(self):
+        text = "\n".join(tc.setup_report({"os": "darwin", "wake_on_network": False, "mac": "aa:bb:cc:dd:ee:ff"}))
+        self.assertIn("wake on network is still OFF", text)
+
+    def test_windows_and_wsl_get_the_manual_steps_because_nothing_can_be_set_from_here(self):
+        for os_name in ("wsl", "windows"):
+            text = "\n".join(tc.setup_report({"os": os_name, "wake_on_network": None, "mac": None}))
+            self.assertIn("Device Manager", text)
+            self.assertIn("BIOS", text)
+
+    def test_linux_without_a_known_wol_state_says_how_to_check_it(self):
+        text = "\n".join(tc.setup_report({"os": "linux", "wake_on_network": None, "mac": "aa:bb:cc:dd:ee:ff"}))
+        self.assertIn("ethtool", text)
+        self.assertIn("BIOS", text)
