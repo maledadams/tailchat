@@ -204,6 +204,30 @@ macOS hardware limit, not a tailchat one. For those, run `tailchat rest <name>`
 (Keep awake) before you walk away: the Mac never sleeps, so it never drops off
 the network. It runs on battery too, so plug in for long stretches.
 
+### Stay awake while work runs
+
+Once `tailchat setup` has run on a Mac or Linux box, a small service (started at
+login) keeps that machine awake as long as:
+
+- something is running in any terminal on it, or in an ssh session (a build, a
+  script, an AI chat); with herdr, a chat whose status is `working` also counts;
+- the last activity ended less than N minutes ago (default **2**). After a
+  wake, the same N minutes let you log in.
+
+The screen can still go dark; only sleep is held off. When the time is up, a
+Mac that tailchat (or anything else, not a person) woke goes back to sleep.
+Someone at the keyboard is never put to sleep, and Keep awake still wins.
+
+Change N any time: `tailchat stay-awake 10`, or `tailchat stay-awake off`. The
+running service picks it up within 10 seconds. `tailchat setup` asks the same
+question once (Enter keeps 2; scripts pass `--minutes 10`).
+
+Limits: "running" means a terminal process that used at least 10% of a core since the
+last look, so a job that waits on the network and uses no CPU is not seen
+(AI chats are, through herdr). A MacBook with the lid closed on battery sleeps
+whatever any program asks. Linux holds the machine awake but does not force
+sleep (its own idle timer does). Not on Windows yet.
+
 ### Chats (needs herdr)
 
 Chats are the agents running inside [herdr](https://herdr.dev). tailchat reads
@@ -276,8 +300,8 @@ this; every pop-up action is a command in the tables above.
 
 | Machine | Do this once |
 |---|---|
-| **Mac** | `tailchat setup`. It lets your user run exactly four commands without a password (`pmset -a disablesleep 0\|1`, `shutdown -r now`, `shutdown -h now`), turns on wake-on-network, and prints the Mac's wake address. Nothing else gets passwordless sudo. |
-| **Linux** | `tailchat setup`. It installs `/etc/polkit-1/rules.d/50-tailchat.rules`, which lets your user do exactly suspend, reboot and power-off. Remove it with `sudo rm` on that file. |
+| **Mac** | `tailchat setup`, once, with your password. It lets your user run exactly four commands without a password (`pmset -a disablesleep 0\|1`, `shutdown -r now`, `shutdown -h now`), turns on wake-on-network, starts the stay-awake service (a LaunchAgent), adds `~/.local/bin` to your PATH if it was missing, asks how long to stay up after the last activity, and ends with a report and the Mac's wake address. Nothing else gets passwordless sudo. |
+| **Linux** | `tailchat setup`. It installs `/etc/polkit-1/rules.d/50-tailchat.rules`, which lets your user do exactly suspend, reboot and power-off (remove it with `sudo rm` on that file), starts the stay-awake service (a systemd user unit), fixes PATH, and prints the wake address. Wake-on-LAN itself is a BIOS and network-card setting; the report says what to run. |
 | **Windows with WSL** | Nothing: power goes through Windows. Turn on Wake-on-LAN in Windows to wake it. |
 | **Windows without WSL** | tailchat can run there (`python tailchat.py list`, `add`, `wake`, `sleep`, `shutdown`, over the OpenSSH client Windows ships) but has no pop-up, and other machines can't power it over ssh yet ([issue #10](https://github.com/maledadams/tailchat/issues/10)). |
 
