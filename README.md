@@ -214,7 +214,7 @@ address. Remove it with `sudo rm /etc/polkit-1/rules.d/50-tailchat.rules`.
 Windows). Windows Python without WSL can *run* tailchat (`python tailchat.py list`,
 `add`, `wake`, `sleep`, `shutdown`, with the OpenSSH client Windows ships) but
 has no popup, and other machines can't power it over ssh yet. See
-[issue: native Windows as a target](https://github.com/maledadams/tailchat/issues).
+[issue #10](https://github.com/maledadams/tailchat/issues/10).
 
 Keep awake is macOS only for now.
 
