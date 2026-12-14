@@ -1,0 +1,226 @@
+"""End-to-end: tailchat as a stranger would run it, in a throwaway HOME with fake `herdr` and `ssh` on PATH.
+Nothing here can reach the real herdr, the real config or a real machine."""
+import importlib.util
+import json
+import os
+import pathlib
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+
+SRC = pathlib.Path(__file__).resolve().parent.parent / "tailchat.py"
+_spec = importlib.util.spec_from_file_location("tailchat", SRC)
+tc = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(tc)
+
+MAC = "02:00:5e:10:00:01"
+FAKE_SSH = """#!/bin/sh
+echo "$@" >> "$HOME/ssh.log"
+for t in $(echo "$FAKE_UP" | tr ',' ' '); do
+  case " $* " in *" $t "*) exit 0 ;; esac
+done
+echo "ssh: Connection timed out" >&2
+exit 255
+"""
+
+
+class Home:
+    """A user's machine: empty HOME, only the tools they have."""
+
+    def __init__(self, herdr_machines=None, up=""):
+        self.home = tempfile.mkdtemp(prefix="tc")
+        self.bin = os.path.join(self.home, "bin")
+        os.makedirs(self.bin)
+        self._tool("ssh", FAKE_SSH)
+        if herdr_machines is not None:
+            self._tool("herdr", "#!/bin/sh\n[ \"$1 $2\" = \"machine list\" ] && echo '%s' && exit 0\nexit 1\n"
+                       % json.dumps(herdr_machines))
+        self.env = {"HOME": self.home, "PATH": self.bin + ":/usr/bin:/bin", "FAKE_UP": up}
+
+    def _tool(self, name, body):
+        p = os.path.join(self.bin, name)
+        with open(p, "w") as f:
+            f.write(body)
+        os.chmod(p, os.stat(p).st_mode | stat.S_IXUSR)
+
+    def run(self, *args):
+        return subprocess.run([sys.executable, str(SRC), *args], env=self.env, capture_output=True, text=True,
+                              cwd=self.home)
+
+    def config(self):
+        with open(os.path.join(self.home, ".config/tailchat/machines.json")) as f:
+            return json.load(f)
+
+    def ssh_log(self):
+        try:
+            with open(os.path.join(self.home, "ssh.log")) as f:
+                return f.read()
+        except FileNotFoundError:
+            return ""
+
+
+class PlainTerminalWithoutHerdr(unittest.TestCase):
+    # (Lucia, 2026-12-14) tailchat must work for someone who has no herdr and no Machines sidebar
+
+    def test_without_herdr_it_lists_this_machine_and_exits_zero(self):
+        r = Home().run("list", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([m["label"] for m in json.loads(r.stdout)], ["this machine"])
+
+    def test_add_declares_a_machine_with_no_herdr_at_all(self):
+        h = Home(up="lab.local")
+        self.assertEqual(h.run("add", "lab", "lab.local", "--wol", MAC).returncode, 0)
+        rows = {m["label"]: m for m in json.loads(h.run("list", "--json").stdout)}
+        self.assertEqual((rows["lab"]["target"], rows["lab"]["wol"], rows["lab"]["state"]),
+                         ("lab.local", MAC, "awake"))
+
+    def test_wake_shorthand_on_an_awake_machine_turns_its_screen_on_over_ssh(self):
+        h = Home(up="lab.local")
+        h.run("add", "lab", "lab.local")
+        r = h.run("wake", "lab")
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "lab is awake"))
+        self.assertIn("tailchat local wake", h.ssh_log())
+
+    def test_a_sleeping_machine_without_a_wake_address_says_how_to_add_one(self):
+        h = Home()
+        h.run("add", "lab", "lab.local")
+        r = h.run("wake", "lab")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("tailchat add", r.stdout)
+
+    def test_power_shorthand_covers_every_action(self):
+        h = Home(up="lab.local")
+        h.run("add", "lab", "lab.local")
+        for act in tc.ACTIONS:
+            self.assertEqual(h.run(act, "lab").returncode, 0, act)
+        self.assertIn("tailchat local shutdown", h.ssh_log())
+
+    def test_chats_on_a_machine_herdr_does_not_know_say_so_instead_of_crashing(self):
+        h = Home()
+        h.run("add", "lab", "lab.local")
+        r = h.run("chats")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("not linked in herdr", r.stdout)
+        r = h.run("tell", "lab", "x", "hi")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("not linked in herdr", r.stdout)
+
+    def test_remove_forgets_a_machine_and_a_missing_one_fails(self):
+        h = Home()
+        h.run("add", "lab", "lab.local")
+        self.assertEqual(h.run("remove", "lab").returncode, 0)
+        self.assertEqual(h.config(), {})
+        self.assertEqual(h.run("remove", "lab").returncode, 1)
+
+    def test_add_refuses_what_ssh_or_the_wake_packet_would_misread(self):
+        h = Home()
+        for bad in (["lab", "-oProxyCommand=x"], ["la b", "lab.local"], ["lab", "lab.local", "--wol", "zz"],
+                    ["lab", "lab.local", "--via", "-x"], ["lab", "lab.local", "--broadcast", "not-an-ip"],
+                    ["this machine", "lab.local"], ["local", "lab.local"]):
+            self.assertEqual(h.run("add", *bad).returncode, 1, bad)
+        self.assertFalse(os.path.exists(os.path.join(h.home, ".config/tailchat/machines.json")))
+
+    def test_add_again_updates_instead_of_duplicating(self):
+        h = Home()
+        h.run("add", "lab", "lab.local")
+        h.run("add", "lab", "10.0.0.5", "--wol", MAC)
+        self.assertEqual(h.config(), {"lab": {"ssh": "10.0.0.5", "wol": MAC}})
+
+    def test_a_hand_edited_config_entry_without_ssh_still_means_a_herdr_machine(self):
+        # as before: {"mac": {"wol": ...}} decorates a herdr machine and never creates one
+        h = Home()
+        os.makedirs(os.path.join(h.home, ".config/tailchat"))
+        with open(os.path.join(h.home, ".config/tailchat/machines.json"), "w") as f:
+            json.dump({"mac": {"wol": MAC}}, f)
+        self.assertEqual([m["label"] for m in json.loads(h.run("list", "--json").stdout)], ["this machine"])
+
+
+class HandEditedConfig(unittest.TestCase):
+    def test_a_non_text_value_is_reported_by_file_name_not_as_a_traceback(self):
+        h = Home()
+        os.makedirs(os.path.join(h.home, ".config/tailchat"))
+        with open(os.path.join(h.home, ".config/tailchat/machines.json"), "w") as f:
+            json.dump({"lab": {"ssh": 5}}, f)
+        r = h.run("list")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("machines.json", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+
+
+class HerdrSidebarSetup(unittest.TestCase):
+    HERDR = [{"label": "mac", "target": "macbook", "enabled": True, "id": "m1"}]
+
+    def test_machines_from_the_sidebar_and_from_add_sit_in_one_list(self):
+        h = Home(self.HERDR, up="macbook")
+        h.run("add", "lab", "lab.local")
+        rows = {m["label"]: m for m in json.loads(h.run("list", "--json").stdout)}
+        self.assertEqual(sorted(rows), ["lab", "mac", "this machine"])
+        self.assertEqual(rows["mac"]["state"], "awake")
+        self.assertEqual(rows["mac"]["herdr"], "mac")
+        self.assertIsNone(rows["lab"]["herdr"])
+
+    def test_adding_a_machine_herdr_already_has_does_not_list_it_twice(self):
+        h = Home(self.HERDR, up="macbook")
+        h.run("add", "mac", "macbook", "--wol", MAC)
+        labels = [m["label"] for m in json.loads(h.run("list", "--json").stdout)]
+        self.assertEqual(labels.count("mac"), 1)
+
+    def test_a_wake_relay_can_be_a_machine_added_by_hand(self):
+        ms = tc.machines(self.HERDR, {"mac": {"wol": MAC, "via": "lab"}, "lab": {"ssh": "lab.local"}})
+        self.assertEqual(next(m for m in ms if m["label"] == "mac")["via"], "lab.local")
+
+
+class AnyNetwork(unittest.TestCase):
+    def test_every_kind_of_address_is_accepted_as_an_ssh_target(self):
+        # Tailscale name, MagicDNS, ZeroTier/WireGuard/LAN IPv4, mDNS .local, IPv6, user@host
+        h = Home()
+        for i, t in enumerate(["macbook", "macbook.tail1234.ts.net", "100.64.0.9", "10.0.0.5", "192.168.1.20",
+                               "lab.local", "fd00::5", "me@lab.local"]):
+            self.assertEqual(h.run("add", f"m{i}", t).returncode, 0, t)
+
+    def test_waking_over_the_same_wifi_needs_no_relay_and_no_overlay_network(self):
+        sent, calls = [], []
+        real = tc.send_wol
+        tc.send_wol = lambda mac, addr=None, port=9: sent.append((mac, addr)) or 0
+        try:
+            m = {"label": "lab", "target": "lab.local", "wol": MAC, "via": None, "broadcast": "192.168.1.255"}
+            ticks = iter(range(0, 1000, 5))
+            ok, msg = tc.wake(m, run=lambda argv: calls.append(argv) or (0 if len(calls) > 2 else 255),
+                              sleep=lambda s: None, now=lambda: next(ticks))
+        finally:
+            tc.send_wol = real
+        self.assertTrue(ok, msg)
+        self.assertEqual(sent, [(MAC, "192.168.1.255")])  # aimed at the LAN, not the VPN a default route may prefer
+
+    def test_the_wake_packet_reaches_the_address_it_is_aimed_at(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as rx:
+            rx.bind(("127.0.0.1", 0))
+            rx.settimeout(2)
+            real = tc.system
+            tc.system = lambda: "linux"
+            try:
+                self.assertEqual(tc.send_wol(MAC, "127.0.0.1", rx.getsockname()[1]), 0)
+            finally:
+                tc.system = real
+            self.assertEqual(rx.recv(200), tc.magic_packet(MAC))
+
+    def test_a_bad_broadcast_address_is_refused_not_sent_to_the_wrong_place(self):
+        with self.assertRaises(ValueError):
+            tc.send_wol(MAC, "lab.local")
+
+
+class InstallWithoutHerdr(unittest.TestCase):
+    def test_install_still_gives_the_tailchat_command_when_herdr_is_missing(self):
+        home = tempfile.mkdtemp(prefix="tc")
+        r = subprocess.run(["sh", str(SRC.parent / "install.sh")], capture_output=True, text=True,
+                           env={"HOME": home, "PATH": "/usr/bin:/bin"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(os.path.islink(os.path.join(home, ".local/bin/tailchat")))
+        self.assertIn("herdr", r.stdout + r.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

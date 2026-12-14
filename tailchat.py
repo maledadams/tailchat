@@ -1,24 +1,31 @@
 #!/usr/bin/env python3
-"""tailchat: connect the herdr machines on your tailnet, their chats and their power, from any of them.
+"""tailchat: your machines, their AI chats and their power, from any of them. Any network, with or without herdr.
 
-  tailchat                        popup (herdr prefix+m): right-click or Enter on a machine
-  tailchat chats                  every agent chat on every machine, whatever account it runs on
+  tailchat list [--json]          every machine and whether it answers (exit 0)
+  tailchat wake|rest|sleep|restart|shutdown <name>
+                                  power one machine; exit 0 = done, 1 = reason printed
+  tailchat add <name> <ssh target> [--wol MAC] [--via NAME] [--broadcast IP]
+                                  declare a machine without herdr; any address ssh reaches
+  tailchat remove <name>          forget a machine added with `add`
+  tailchat chats                  every agent chat on every herdr machine, whatever account it runs on
   tailchat tell <name> <chat> <message>
                                   send a chat a message, wait, print its answer
   tailchat last <name> <chat>     print a chat's latest answer without sending anything
-  tailchat power <name> <act>     act on a herdr machine by label or ssh target
-  tailchat list                   herdr machines and whether they answer
+  tailchat                        popup (herdr prefix+m): right-click or Enter on a machine
+  tailchat power <name> <act>     same as `tailchat <act> <name>`
   tailchat local <act>            act on this machine (what ssh runs on the target)
-  tailchat wol <mac>              send a Wake-on-LAN packet from this machine
+  tailchat wol <mac> [broadcast]  send a Wake-on-LAN packet from this machine
   tailchat setup                  once per Mac: passwordless power commands + wake on network
 
-<name> is a herdr machine label, its ssh target, or `local`. <chat> is a herdr agent name or pane id
-(see `tailchat chats`; name one with `herdr agent rename <pane> <name>`).
-Actions: wake, rest (keep running, screen off), sleep, restart, shutdown.
-Wake addresses: ~/.config/tailchat/machines.json, e.g. {"mac": {"wol": "02:00:..", "via": "home-pc"}}
+<name> is a machine name from `tailchat list`, its ssh target, or `local`. <chat> is a herdr agent name or
+pane id (see `tailchat chats`; name one with `herdr agent rename <pane> <name>`).
+Wake a sleeping machine: `tailchat add <name> <target> --wol <mac>`; add `--via <name>` when it is on another
+network than this machine, `--broadcast <lan>.255` when a VPN owns this machine's default route.
+Settings live in ~/.config/tailchat/machines.json. Only a sleeping machine can be woken, not a shut-down one.
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
@@ -81,16 +88,21 @@ def local_plan(action: str, os_name: str) -> list:
 
 
 def machines(herdr_list: list, config: dict) -> list:
-    linked = [m for m in herdr_list if m.get("target") and m.get("enabled", True)]
-    by_label = {m.get("label"): m["target"] for m in linked}
+    """herdr's linked machines plus any declared by hand ({"ssh": target}); config adds wake settings to either."""
     out = []
-    for m in linked:
-        label = m.get("label") or m["target"]
-        extra = config.get(label) or config.get(m["target"]) or {}
-        via = extra.get("via")
-        out.append({"label": label, "target": m["target"], "herdr": m.get("label") or m.get("id"),
-                    "wol": extra.get("wol"),
-                    "via": by_label.get(via, via)})  # a relay may be named by its herdr label
+    for m in herdr_list:
+        if m.get("target") and m.get("enabled", True):
+            out.append({"label": m.get("label") or m["target"], "target": m["target"],
+                        "herdr": m.get("label") or m.get("id")})
+    known = {x for m in out for x in (m["label"], m["target"])}
+    for name, extra in config.items():  # no herdr needed: any ssh-reachable address on any network
+        if extra.get("ssh") and name not in known and extra["ssh"] not in known:
+            out.append({"label": name, "target": extra["ssh"], "herdr": None})
+    by_label = {m["label"]: m["target"] for m in out}
+    for m in out:
+        extra = config.get(m["label"]) or config.get(m["target"]) or {}
+        m["wol"], m["broadcast"] = extra.get("wol"), extra.get("broadcast")
+        m["via"] = by_label.get(extra.get("via"), extra.get("via"))  # a relay may be named by its label
     return out
 
 
@@ -146,8 +158,11 @@ def wake(m: dict, run, sleep=time.sleep, now=time.monotonic, timeout=90):
         run(remote_argv(m["target"], ["local", "wake"]))
         return True, f"{m['label']} is awake"
     if not m.get("wol"):
-        return False, f"{m['label']} is asleep and has no wake address in {CONFIG}"
-    sent = run(remote_argv(m["via"], ["wol", m["wol"]])) if m.get("via") else send_wol(m["wol"])
+        return False, (f"{m['label']} is asleep and has no wake address; "
+                       f"add one: tailchat add {m['label']} {m['target']} --wol <mac address>")
+    bcast = m.get("broadcast")
+    sent = run(remote_argv(m["via"], ["wol", m["wol"], *([bcast] if bcast else [])])) if m.get("via") \
+        else send_wol(m["wol"], bcast)
     if sent != 0:
         return False, f"could not send the wake packet via {m.get('via') or 'this machine'}"
     deadline = now() + timeout
@@ -159,12 +174,14 @@ def wake(m: dict, run, sleep=time.sleep, now=time.monotonic, timeout=90):
     return False, f"{m['label']} did not wake within {timeout}s (Wi-Fi Macs often ignore wake packets; use Keep awake)"
 
 
-def send_wol(mac: str) -> int:
+def send_wol(mac: str, addr=None, port: int = 9) -> int:
+    """Broadcast a magic packet. addr aims it at one LAN (e.g. 192.168.1.255) when a VPN owns the default route."""
     packet = magic_packet(mac)
+    addr = str(ipaddress.IPv4Address(addr)) if addr else "255.255.255.255"  # ValueError on a name or typo
     if system() == "wsl":  # the WSL VM sits behind NAT; Windows owns the LAN
         hexed = ",".join(f"0x{b:02x}" for b in packet)
         ps = (f"$u=New-Object System.Net.Sockets.UdpClient; $u.EnableBroadcast=$true; [byte[]]$p={hexed}; "
-              "[void]$u.Send($p,$p.Length,'255.255.255.255',9); $u.Close()")
+              f"[void]$u.Send($p,$p.Length,'{addr}',{port}); $u.Close()")
         try:
             return subprocess.call([WIN + "/WindowsPowerShell/v1.0/powershell.exe", "-NoProfile", "-Command", ps])
         except OSError:  # Windows interop turned off
@@ -172,7 +189,7 @@ def send_wol(mac: str) -> int:
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-            s.sendto(packet, ("255.255.255.255", 9))
+            s.sendto(packet, (addr, port))
     except OSError:  # no network
         return 1
     return 0
@@ -293,17 +310,76 @@ def load(warn=lambda msg: print(f"tailchat: {msg}", file=sys.stderr)) -> list:
         config = {}
     except ValueError as e:
         sys.exit(f"{CONFIG}: {e}")
-    if not isinstance(config, dict) or not all(isinstance(v, dict) for v in config.values()):
-        sys.exit(f'{CONFIG}: expected {{"<machine>": {{"wol": "<mac address>", "via": "<ssh target>"}}}}')
-    return [{"label": "this machine", "target": None, "herdr": None, "wol": None, "via": None}] + \
+    if not isinstance(config, dict) or not all(
+            isinstance(v, dict) and all(isinstance(x, str) for x in v.values()) for v in config.values()):
+        sys.exit(f'{CONFIG}: expected {{"<machine>": {{"ssh": "<target>", "wol": "<mac>", "via": "<machine>"}}}}; '
+                 "fix it, or add machines with `tailchat add`")
+    return [{"label": "this machine", "target": None, "herdr": None, "wol": None, "via": None,
+             "broadcast": None}] + \
         machines(herdr_list, config)
+
+
+def _save(config: dict):
+    os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+    tmp = CONFIG + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(config, f, indent=2, sort_keys=True)
+    os.replace(tmp, CONFIG)  # never a half-written file
+
+
+def _config() -> dict:
+    try:
+        with open(CONFIG) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+    except ValueError as e:
+        sys.exit(f"{CONFIG}: {e}")
+
+
+def add(args: list):
+    """tailchat add <name> <ssh target> [--wol MAC] [--via MACHINE] [--broadcast IP]: no herdr needed."""
+    import argparse
+    p = argparse.ArgumentParser(prog="tailchat add", exit_on_error=False)
+    p.add_argument("name")
+    p.add_argument("target")
+    p.add_argument("--wol")
+    p.add_argument("--via")
+    p.add_argument("--broadcast")
+    try:
+        a = p.parse_args(args)
+        for what, v in (("name", a.name), ("ssh target", a.target), ("--via", a.via)):
+            if v is not None:
+                _check(v, what)
+        if a.name in ("this machine", "local"):
+            raise ValueError(f"{a.name!r} is reserved")
+        if a.wol:
+            magic_packet(a.wol)
+        if a.broadcast:
+            ipaddress.IPv4Address(a.broadcast)
+    except (ValueError, argparse.ArgumentError) as e:
+        sys.exit(f"tailchat add: {e}")
+    config = _config()
+    config[a.name] = {k: v for k, v in (("ssh", a.target), ("wol", a.wol), ("via", a.via),
+                                        ("broadcast", a.broadcast)) if v}
+    _save(config)
+    print(f"added {a.name} ({a.target}); try: tailchat list")
+
+
+def remove(name: str) -> tuple:
+    config = _config()
+    if name not in config:
+        return False, f"{name} is not in {CONFIG} (machines linked in herdr are removed in herdr)"
+    del config[name]
+    _save(config)
+    return True, f"removed {name}"
 
 
 def find(name: str) -> dict:
     for m in load():
         if name in (m["label"], m["target"]) or (name == "local" and m["target"] is None):
             return m
-    sys.exit(f"no herdr machine called {name!r}; see `tailchat list`")
+    sys.exit(f"no machine called {name!r}; see `tailchat list`, or add it: tailchat add {name} <ssh target>")
 
 
 # ---------- chats: every agent chat on every machine, each signed in to its own account ----------
@@ -319,6 +395,8 @@ def herdr_argv(m: dict, *args) -> list:
     herdr = herdr_bin()
     if herdr is None:
         raise FileNotFoundError("herdr not found on this machine; install it from https://herdr.dev")
+    if m["target"] is not None and not m["herdr"]:
+        raise FileNotFoundError(f"{m['label']} is not linked in herdr (power only); link it: herdr machine add")
     return [herdr, *(["--machine", m["herdr"]] if m["target"] is not None else []), *args]
 
 
@@ -628,9 +706,18 @@ def main(argv):
         ms = load()
         with ThreadPoolExecutor(max_workers=16) as pool:  # each probe can take its whole ssh timeout
             states = list(pool.map(lambda m: "awake" if m["target"] is None else probe(m["target"]), ms))
+        if rest == ["--json"]:
+            print(json.dumps([{**m, "state": st} for m, st in zip(ms, states)], indent=2))
+            return
         for m, state in zip(ms, states):
             print(f"{m['label']:<14} {m['target'] or '-':<22} {state}")
         return
+    if cmd == "add":
+        return add(rest)
+    if cmd == "remove" and len(rest) == 1:
+        ok, msg = remove(rest[0])
+        print(msg)
+        sys.exit(0 if ok else 1)
     if cmd == "chats":
         for row in chats():
             print("{:<12} {:<18} {:<18} {}".format(*row))
@@ -647,11 +734,13 @@ def main(argv):
         ok, msg = bool(text), text or ""
     elif cmd == "power" and len(rest) == 2:
         ok, msg = act(find(rest[0]), rest[1])
+    elif cmd in ACTIONS and len(rest) == 1:  # `tailchat wake lab`
+        ok, msg = act(find(rest[0]), cmd)
     elif cmd == "local" and len(rest) == 1:
         ok, msg = run_local(rest[0]) if rest[0] in ACTIONS else (False, f"unknown action {rest[0]!r}")
-    elif cmd == "wol" and len(rest) == 1:
+    elif cmd == "wol" and len(rest) in (1, 2):
         try:
-            ok, msg = send_wol(rest[0]) == 0, f"wake packet sent to {rest[0]}"
+            ok, msg = send_wol(*rest) == 0, f"wake packet sent to {rest[0]}"
         except ValueError as e:
             ok, msg = False, str(e)
     elif cmd == "setup":
