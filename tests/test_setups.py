@@ -300,8 +300,12 @@ class WakeHoldsUp(unittest.TestCase):
         self.assertEqual(len(sent), 4)  # t=0, 15, 30, 45
 
     def test_a_failed_wake_on_a_mac_points_at_the_check_that_finds_the_cause(self):
-        ok, msg = tc.wake(self.MACHINE, run=lambda argv: 255 if "wol" not in argv else 0,
-                          sleep=lambda s: None, now=iter(range(0, 999, 40)).__next__, timeout=60)
+        real, tc.send_wol = tc.send_wol, lambda *a, **k: 0  # the CI runner's network may not allow a broadcast
+        try:
+            ok, msg = tc.wake(self.MACHINE, run=lambda argv: 255 if "wol" not in argv else 0,
+                              sleep=lambda s: None, now=iter(range(0, 999, 40)).__next__, timeout=60)
+        finally:
+            tc.send_wol = real
         self.assertFalse(ok)
         self.assertIn("tailchat check mac2", msg)
 
