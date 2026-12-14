@@ -195,6 +195,11 @@ be true:
    sends it for you. If this machine has a VPN plus Wi-Fi and the packet goes
    out the wrong one, aim it with `--broadcast 192.168.1.255`.
 
+Any machine can wake any other, not only the one you set up first. Run
+`tailchat setup` (or just `tailchat sync`) on each machine while the others are
+awake: it asks each awake machine for its real wake address and stores it, fixing
+stale ones. Do it again after you change a machine's Wi-Fi or network card.
+
 If a machine won't wake, **run `tailchat check <name>` while it is awake.** It
 tells you if wake-on-network is off, or if the wake address tailchat has isn't
 the machine's.

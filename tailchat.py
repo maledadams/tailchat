@@ -16,6 +16,7 @@
   tailchat local <act>            act on this machine (what ssh runs on the target)
   tailchat wol <mac> [broadcast]  send a Wake-on-LAN packet from this machine
   tailchat check <name>           why a machine will not wake (run while it is awake)
+  tailchat sync                   learn every awake machine's wake address, so any machine can wake any other
   tailchat setup [--minutes N|off]
                                   once per Mac or Linux box: passwordless power, wake on network, the stay-awake
                                   service, PATH; asks how long to stay up after the last activity (default 2 min)
@@ -241,6 +242,36 @@ def wake_advice(info: dict, m: dict) -> list:
                     if info.get("os") == "darwin" else
                     "settings look right. Check Wake-on-LAN in the BIOS and the network adapter's power settings")
     return tips
+
+
+def remote_info(target: str):
+    """What `tailchat local check` says on another machine, or None when it is asleep or too old."""
+    try:
+        r = subprocess.run(remote_argv(target, ["local", "check"]), stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=20)
+        return json.loads(r.stdout)
+    except (ValueError, OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def learn_wake_addresses(ms: list, fetch=remote_info) -> dict:
+    """{label: address} for every machine that is awake and reports an address different from the one we hold."""
+    from concurrent.futures import ThreadPoolExecutor
+    others = [m for m in ms if m["target"]]
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        infos = list(pool.map(lambda m: fetch(m["target"]), others))
+    return {m["label"]: (i["mac"]).lower() for m, i in zip(others, infos)
+            if i and i.get("mac") and i["mac"].lower() != (m.get("wol") or "").lower()}
+
+
+def sync(ms: list, fetch=remote_info) -> dict:
+    found = learn_wake_addresses(ms, fetch)
+    if found:
+        config = _config()
+        for name, mac in found.items():
+            config[name] = {**config.get(name, {}), "wol": mac}
+        _save(config)
+    return found
 
 
 def check(m: dict) -> tuple:
@@ -1086,6 +1117,12 @@ def setup(args=()):
         print("stay awake could not start:", problem)
     if note:
         print(note)
+    try:  # so this machine can wake the others, and they can wake it, without typing an address
+        found = sync(load(warn=lambda msg: None))
+    except (OSError, SystemExit):
+        found = {}
+    for name, mac in found.items():
+        print(f"learned the wake address of {name}: {mac}")
 
 
 # ---------- popup ----------
@@ -1281,6 +1318,10 @@ def main(argv):
         ok, msg = act(find(rest[0]), rest[1])
     elif cmd in ACTIONS and len(rest) == 1:  # `tailchat wake lab`
         ok, msg = act(find(rest[0]), cmd)
+    elif cmd == "sync" and not rest:
+        found = sync(load())
+        print("\n".join(f"{n}: wake address is now {a}" for n, a in found.items()) or
+              "every machine that is awake already has the right wake address")
     elif cmd == "check" and len(rest) == 1:
         ok, msg = check(find(rest[0]))
     elif cmd == "local" and rest == ["check"]:

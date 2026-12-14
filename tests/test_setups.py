@@ -375,3 +375,34 @@ class MacAddressPitfalls(unittest.TestCase):
     def test_no_readable_address_says_so_instead_of_printing_nothing(self):
         text = "\n".join(tc.setup_report({"os": "darwin", "wake_on_network": True, "mac": None}))
         self.assertIn("could not read", text)
+
+
+class MachinesLearnEachOther(unittest.TestCase):
+    # (Lucia, 2026-12-14) Any machine wakes any other, so each one must know every wake address without typing them.
+    def ms(self):
+        return [{"label": "this machine", "target": None, "wol": None},
+                {"label": "mac", "target": "m1", "wol": "00:00:00:00:00:01"},
+                {"label": "pc", "target": "p1", "wol": None},
+                {"label": "off", "target": "o1", "wol": None}]
+
+    def fetch(self, target):
+        return {"m1": {"mac": "AA:BB:CC:00:00:01"}, "p1": {"mac": "aa:bb:cc:00:00:02"}, "o1": None}[target]
+
+    def test_it_learns_missing_addresses_and_fixes_stale_ones_of_machines_that_are_awake(self):
+        self.assertEqual(tc.learn_wake_addresses(self.ms(), self.fetch),
+                         {"mac": "aa:bb:cc:00:00:01", "pc": "aa:bb:cc:00:00:02"})
+
+    def test_a_machine_that_is_asleep_keeps_what_it_had(self):
+        self.assertNotIn("off", tc.learn_wake_addresses(self.ms(), self.fetch))
+
+    def test_an_address_that_is_already_right_is_not_rewritten_in_another_case(self):
+        ms = [{"label": "mac", "target": "m1", "wol": "aa:bb:cc:00:00:01"}]
+        self.assertEqual(tc.learn_wake_addresses(ms, self.fetch), {})
+
+    def test_sync_saves_what_it_learned_and_keeps_the_relay_and_the_rest_of_each_entry(self):
+        real, tc.CONFIG = tc.CONFIG, os.path.join(tempfile.mkdtemp(), "machines.json")
+        self.addCleanup(setattr, tc, "CONFIG", real)
+        tc._save({"mac": {"wol": "00:00:00:00:00:01", "via": "relay"}})
+        tc.sync(self.ms(), self.fetch)
+        self.assertEqual(tc._config()["mac"], {"wol": "aa:bb:cc:00:00:01", "via": "relay"})
+        self.assertEqual(tc._config()["pc"], {"wol": "aa:bb:cc:00:00:02"})
